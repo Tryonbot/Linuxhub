@@ -1,0 +1,157 @@
+/* ld_gfx.c - 纯软件光栅化实现。像素格式固定为线性 ABGR8888：
+ * 内存布局字节序为 B,G,R,A（对应 DRM_FORMAT_ARGB8888 小端），
+ * 与 wd-producer-stub.c 中 0xff000000 | (r<<16)|(g<<8)|b 的写法一致。 */
+#include "ld_gfx.h"
+
+static inline void put_px(ld_fb_t *fb, int x, int y, ld_color_t c)
+{
+    if (x < 0 || y < 0 || (uint32_t)x >= fb->width || (uint32_t)y >= fb->height)
+        return;
+    uint8_t *p = fb->pixels + (size_t)y * fb->stride + (size_t)x * 4;
+    p[0] = c.b; p[1] = c.g; p[2] = c.r; p[3] = c.a;
+}
+
+void ld_fb_clear(ld_fb_t *fb, ld_color_t c)
+{
+    for (uint32_t y = 0; y < fb->height; y++) {
+        uint8_t *row = fb->pixels + (size_t) y * fb->stride;
+        for (uint32_t x = 0; x < fb->width; x++) {
+            row[x * 4 + 0] = c.b;
+            row[x * 4 + 1] = c.g;
+            row[x * 4 + 2] = c.r;
+            row[x * 4 + 3] = c.a;
+        }
+    }
+}
+
+void ld_fill_rect(ld_fb_t *fb, int x, int y, int w, int h, ld_color_t c)
+{
+    for (int yy = y; yy < y + h; yy++)
+        for (int xx = x; xx < x + w; xx++)
+            put_px(fb, xx, yy, c);
+}
+
+void ld_fill_rect_alpha(ld_fb_t *fb, int x, int y, int w, int h, ld_color_t c, uint8_t alpha)
+{
+    for (int yy = y; yy < y + h; yy++) {
+        for (int xx = x; xx < x + w; xx++) {
+            if (xx < 0 || yy < 0 || (uint32_t)xx >= fb->width || (uint32_t)yy >= fb->height)
+                continue;
+            uint8_t *p = fb->pixels + (size_t) yy * fb->stride + (size_t) xx * 4;
+            uint16_t a = alpha;
+            p[0] = (uint8_t)((c.b * a + p[0] * (255 - a)) / 255);
+            p[1] = (uint8_t)((c.g * a + p[1] * (255 - a)) / 255);
+            p[2] = (uint8_t)((c.r * a + p[2] * (255 - a)) / 255);
+        }
+    }
+}
+
+void ld_hline(ld_fb_t *fb, int x, int y, int w, ld_color_t c)
+{
+    for (int xx = x; xx < x + w; xx++) put_px(fb, xx, y, c);
+}
+
+void ld_fill_roundrect(ld_fb_t *fb, int x, int y, int w, int h, int r, ld_color_t c)
+{
+    if (r <= 0) { ld_fill_rect(fb, x, y, w, h, c); return; }
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    /* 中心十字覆盖主体 */
+    ld_fill_rect(fb, x + r, y, w - 2 * r, h, c);
+    ld_fill_rect(fb, x, y + r, w, h - 2 * r, c);
+    /* 四角：圆心分别在 (x+r,y+r) 等，按欧氏距离判定，逐行填连续段 */
+    for (int cy = 0; cy < r; cy++) {
+        for (int cx = 0; cx < r; cx++) {
+            int d2 = (r - cx) * (r - cx) + (r - cy) * (r - cy);
+            if (d2 > r * r) continue;
+            put_px(fb, x + cx,        y + cy,        c);
+            put_px(fb, x + w - 1 - cx, y + cy,        c);
+            put_px(fb, x + cx,        y + h - 1 - cy, c);
+            put_px(fb, x + w - 1 - cx, y + h - 1 - cy, c);
+        }
+    }
+}
+
+/* 5x7 点阵字体，仅覆盖本界面需要的 ASCII 子集。
+ * 每行 5 bit，bit4 为最左列。 */
+static const uint8_t font5x7[][7] = {
+    [' '] = {0,0,0,0,0,0,0},
+    ['A'] = {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},
+    ['B'] = {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},
+    ['C'] = {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},
+    ['D'] = {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E},
+    ['E'] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},
+    ['F'] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},
+    ['G'] = {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},
+    ['H'] = {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},
+    ['I'] = {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},
+    ['J'] = {0x07,0x02,0x02,0x02,0x02,0x12,0x0C},
+    ['K'] = {0x11,0x12,0x14,0x18,0x14,0x12,0x11},
+    ['L'] = {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},
+    ['M'] = {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},
+    ['N'] = {0x11,0x19,0x15,0x13,0x11,0x11,0x11},
+    ['O'] = {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},
+    ['P'] = {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},
+    ['Q'] = {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D},
+    ['R'] = {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},
+    ['S'] = {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},
+    ['T'] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},
+    ['U'] = {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},
+    ['V'] = {0x11,0x11,0x11,0x11,0x11,0x0A,0x04},
+    ['W'] = {0x11,0x11,0x11,0x15,0x15,0x1B,0x11},
+    ['X'] = {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11},
+    ['Y'] = {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},
+    ['Z'] = {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F},
+    ['0'] = {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},
+    ['1'] = {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
+    ['2'] = {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F},
+    ['3'] = {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E},
+    ['4'] = {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},
+    ['5'] = {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},
+    ['6'] = {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E},
+    ['7'] = {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
+    ['8'] = {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},
+    ['9'] = {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C},
+    [':'] = {0x00,0x04,0x04,0x00,0x04,0x04,0x00},
+    ['.'] = {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C},
+    ['-'] = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},
+    ['/'] = {0x01,0x02,0x02,0x04,0x08,0x08,0x10},
+    ['%'] = {0x19,0x19,0x02,0x04,0x08,0x13,0x13},
+    ['x'] = {0x00,0x11,0x0A,0x04,0x0A,0x11,0x00},
+};
+
+static const uint8_t blank_glyph[7] = {0,0,0,0,0,0,0};
+
+static const uint8_t *glyph(char ch)
+{
+    unsigned char c = (unsigned char)ch;
+    if (c >= 'a' && c <= 'z') c -= 32; /* 小写映射为大写（点阵只存大写） */
+    if (c >= 128) return blank_glyph;
+    const uint8_t *g = font5x7[c];
+    for (int i = 0; i < 7; i++) if (g[i]) return g;
+    return blank_glyph; /* 未覆盖的字符留白 */
+}
+
+int ld_text_width(const char *text, int scale)
+{
+    int n = 0;
+    for (const char *p = text; *p; p++) n++;
+    return n * 6 * scale;
+}
+
+void ld_draw_text(ld_fb_t *fb, int x, int y, const char *text, ld_color_t c, int scale)
+{
+    int cx = x;
+    for (const char *p = text; *p; p++) {
+        const uint8_t *g = glyph(*p);
+        for (int row = 0; row < 7; row++) {
+            uint8_t bits = g[row];
+            for (int col = 0; col < 5; col++) {
+                if (bits & (1u << (4 - col))) {
+                    ld_fill_rect(fb, cx + col * scale, y + row * scale, scale, scale, c);
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}

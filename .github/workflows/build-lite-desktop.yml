@@ -1,0 +1,56 @@
+name: build lite-desktop
+
+# 云端编译自研轻量桌面 compositor（纯 C，交叉编译 ARM64）。
+# 与 APK 构建无关，不需要 Android SDK/NDK，只需 gcc-aarch64-linux-gnu。
+# 同时跑离屏渲染测试，确保每次提交绘制/交互逻辑没退化。
+on:
+  push:
+    branches: [lite-desktop]
+    paths:
+      - 'lite-desktop/**'
+      - '.github/workflows/build-lite-desktop.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装交叉编译工具链
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+
+      - name: 离屏渲染与交互自检（本地 x86）
+        working-directory: lite-desktop
+        run: |
+          cc -O2 -std=c11 -Wall -Iinclude -Isrc \
+             src/ld_gfx.c src/ld_shell.c tests/render_test.c -o /tmp/render_test
+          /tmp/render_test | tee /tmp/render_result.txt
+          grep -q "moved=YES" /tmp/render_result.txt || { echo "触摸拖动断言失败"; exit 1; }
+
+      - name: 交叉编译 ARM64 产物
+        working-directory: lite-desktop
+        run: ./scripts/build-aarch64.sh
+
+      - name: 校验产物架构与依赖
+        working-directory: lite-desktop
+        run: |
+          file bin/lite-desktop
+          aarch64-linux-gnu-readelf -d bin/lite-desktop | grep NEEDED
+          test -s bin/lite-desktop
+
+      - name: 上传 ARM64 二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: lite-desktop-arm64
+          path: lite-desktop/bin/lite-desktop
+          if-no-files-found: error
+
+      - name: 上传渲染预览图
+        uses: actions/upload-artifact@v4
+        with:
+          name: lite-desktop-preview
+          path: lite-desktop/tests/*.png
+          if-no-files-found: error
