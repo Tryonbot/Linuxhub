@@ -5,7 +5,7 @@ object SetupCatalog {
         InstallComponent.SUDO,
         InstallComponent.CHINESE,
         InstallComponent.DESKTOP,
-        InstallComponent.GNOME,
+        InstallComponent.KDE,
         InstallComponent.X11,
         InstallComponent.PULSEAUDIO,
         InstallComponent.FILE_MANAGER,
@@ -37,7 +37,7 @@ object SetupCatalog {
     fun resolveSelection(selected: Set<InstallComponent>): Set<InstallComponent> {
         val desktopBuiltIns = if (InstallComponent.DESKTOP in selected) {
             setOf(
-                InstallComponent.GNOME,
+                InstallComponent.KDE,
                 InstallComponent.X11,
                 InstallComponent.PULSEAUDIO,
                 InstallComponent.FILE_MANAGER
