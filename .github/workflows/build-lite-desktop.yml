@@ -23,9 +23,11 @@ jobs:
       - name: 安装编译依赖
         run: |
           sudo apt-get update -qq
+          # Ubuntu 上 wayland 的开发头/库统一由 libwayland-dev 提供
+          # （含 server + client），不是 libwayland-server-dev。
           sudo apt-get install -y -qq \
             gcc-aarch64-linux-gnu \
-            libwayland-server-dev libwayland-client-dev
+            libwayland-dev
 
       - name: 校验协议代码与 vendored 运行库齐全
         working-directory: lite-desktop
