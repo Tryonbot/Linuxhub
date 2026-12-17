@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # 交叉编译 lite-desktop 为 ARM64（Android 工程机 rootfs 用）。
 #
-# 三种工具链任选其一（按优先级自动探测）：
-#   1) Android NDK 的 clang + sysroot（推荐，与 App 的 NDK 一致）
-#   2) aarch64-linux-gnu 交叉编译器（系统包 gcc-aarch64-linux-gnu）
-#   3) 容器内本地编译（若已在 ARM64 环境）
+# 目标运行环境是 LinuxHub 容器内的 Ubuntu rootfs（glibc），
+# 因此产物必须是 glibc ELF：interpreter=/lib/ld-linux-aarch64.so.1，依赖 libc.so.6。
+# 注意：不能用 Android NDK clang 编译！NDK 产物用 /system/bin/linker64 + libc.so，
+# 在这个 Ubuntu 容器里根本跑不起来。
 #
-# 产物：bin/lite-desktop（ARM64 ELF），拷贝进 rootfs 的
+# 工具链按优先级探测：
+#   1) aarch64-linux-gnu-gcc（系统包 gcc-aarch64-linux-gnu，产出正确的 glibc ELF）
+#   2) 容器内本地编译（若已在 ARM64 的 glibc 环境）
+#
+# 产物：bin/lite-desktop（ARM64 glibc ELF），拷贝进 rootfs 的
 #       /opt/lite-desktop/bin/ 即可。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,21 +23,19 @@ mkdir -p bin
 
 echo "== lite-desktop aarch64 build =="
 
-if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang" ]; then
-    CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
-    echo "[1/3] using Android NDK clang: $CC"
-    "$CC" -O2 -std=c11 -Wall -Wextra -D_GNU_SOURCE $INC "${SRC[@]}" -o "$OUT" -pthread
-
-elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-    echo "[2/3] using aarch64-linux-gnu-gcc"
+# 注意：目标是 glibc rootfs（Ubuntu 容器），必须用 glibc 交叉编译器。
+# 不能用 Android NDK clang —— 它产出的是 /system/bin/linker64 + libc.so（Bionic），
+# 在 Ubuntu rootfs 里没有 Android linker 和 libc.so，无法运行。
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    echo "[1/2] using aarch64-linux-gnu-gcc (glibc, target rootfs)"
     aarch64-linux-gnu-gcc -O2 -std=c11 -Wall -Wextra -D_GNU_SOURCE $INC "${SRC[@]}" -o "$OUT" -pthread
 
-elif [ "$(uname -m)" = "aarch64" ]; then
-    echo "[3/3] native aarch64 build"
+elif [ "$(uname -m)" = "aarch64" ] && [ -e /lib/ld-linux-aarch64.so.1 ]; then
+    echo "[2/2] native aarch64 glibc build"
     cc -O2 -std=c11 -Wall -Wextra -D_GNU_SOURCE $INC "${SRC[@]}" -o "$OUT" -pthread
 
 else
-    echo "ERROR: 找不到 ARM64 工具链。请设置 ANDROID_NDK_HOME，或安装 gcc-aarch64-linux-gnu。" >&2
+    echo "ERROR: 需要 glibc ARM64 工具链。请安装 gcc-aarch64-linux-gnu。" >&2
     echo "  apt install gcc-aarch64-linux-gnu" >&2
     exit 1
 fi

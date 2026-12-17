@@ -40,6 +40,13 @@ jobs:
           file bin/lite-desktop
           aarch64-linux-gnu-readelf -d bin/lite-desktop | grep NEEDED
           test -s bin/lite-desktop
+          # 必须是 glibc ELF（Ubuntu rootfs），不能是 Android Bionic 产物
+          INTERP=$(aarch64-linux-gnu-readelf -l bin/lite-desktop | grep -o '/lib/ld-linux-aarch64.so.1' | head -1)
+          test "$INTERP" = "/lib/ld-linux-aarch64.so.1" || {
+            echo "产物解释器错误: $INTERP（需要 glibc ld-linux-aarch64.so.1，不是 Android linker）"; exit 1; }
+          aarch64-linux-gnu-readelf -d bin/lite-desktop | grep -q 'libc.so.6' || {
+            echo "产物缺少 glibc 依赖 libc.so.6"; exit 1; }
+          echo "产物校验通过：glibc ARM64 ELF"
 
       - name: 上传 ARM64 二进制
         uses: actions/upload-artifact@v4
