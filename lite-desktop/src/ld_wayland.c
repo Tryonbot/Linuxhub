@@ -1,0 +1,686 @@
+/* ld_wayland.c - 内嵌最小 Wayland compositor。
+ *
+ * 服务端全局：wl_compositor / wl_shm / wl_seat / wl_output / xdg_wm_base
+ * 客户端接口：wl_surface / wl_buffer / wl_shm_pool / wl_callback /
+ *             wl_pointer / wl_keyboard / wl_touch / xdg_surface /
+ *             xdg_toplevel / xdg_positioner
+ *
+ * 合成：wl_shm 提交的 ARGB8888/XRGB8888 buffer 由软件 blit 到 ld_fb
+ * (WD dmabuf)。无 wlroots / GBM / EGL，全部 CPU，占用极小。
+ */
+#include "ld_wayland.h"
+
+#include <wayland-server-core.h>
+#include <wayland-server.h>
+#include "wayland-server-protocol.h"
+#include "xdg-shell-protocol.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <errno.h>
+
+/* ---------- 内部：buffer 元数据（挂在 wl_buffer 的 user_data 上） ---------- */
+typedef struct buf_meta {
+    void   *pixels;                 /* 指向 shm pool mmap 区 + offset */
+    int     width, height, stride;
+    uint32_t format;
+    struct wl_listener destroy_l;   /* buffer 销毁时清理 surface 引用 */
+    ld_wl_surface_t *surface;       /* attach 到哪个 surface（attach 时填） */
+} buf_meta_t;
+
+typedef struct {
+    void   *base;
+    size_t  size;
+    int     fd;
+} shm_pool_t;
+
+/* ---------- 前向 ---------- */
+static void xdg_surface_configure(ld_wl_surface_t *s);
+static void surface_release_buffer(ld_wl_surface_t *s);
+
+/* ---------- 通用工具 ---------- */
+static ld_wl_surface_t *surf(struct wl_resource *r)
+{
+    return r ? (ld_wl_surface_t *)wl_resource_get_user_data(r) : NULL;
+}
+static uint32_t next_serial(ld_wl_t *wl) { return ++wl->serial; }
+
+/* ================================================================
+ * wl_buffer
+ * ================================================================ */
+static void bufmeta_destroy_handler(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    buf_meta_t *m = wl_container_of(listener, m, destroy_l);
+    if (m->surface) {
+        ld_wl_surface_t *s = m->surface;
+        if (s->buffer_meta == m) surface_release_buffer(s);
+        if (s->attached_meta == m) s->attached_meta = NULL;
+    }
+    wl_list_remove(&m->destroy_l.link);
+    free(m);
+}
+
+static void buffer_destroy(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    wl_resource_destroy(r); /* 触发 destroy_l -> bufmeta_destroy_handler */
+}
+
+static const struct wl_buffer_interface buffer_impl = {
+    .destroy = buffer_destroy,
+};
+
+/* ================================================================
+ * wl_shm_pool
+ * ================================================================ */
+static void shm_pool_res_destroy(struct wl_resource *r)
+{
+    shm_pool_t *p = (shm_pool_t *)wl_resource_get_user_data(r);
+    if (p) {
+        if (p->base && p->base != MAP_FAILED) munmap(p->base, p->size);
+        if (p->fd >= 0) close(p->fd);
+        free(p);
+    }
+}
+
+static void shm_pool_create_buffer(struct wl_client *client, struct wl_resource *r,
+                                   uint32_t id, int32_t offset, int32_t w, int32_t h,
+                                   int32_t stride, uint32_t format)
+{
+    shm_pool_t *pool = (shm_pool_t *)wl_resource_get_user_data(r);
+    (void)client;
+
+    struct wl_resource *bres = wl_resource_create(client, &wl_buffer_interface, 1, id);
+    if (!bres) { wl_client_post_no_memory(client); return; }
+
+    buf_meta_t *m = calloc(1, sizeof(*m));
+    if (!m) { wl_resource_destroy(bres); wl_client_post_no_memory(client); return; }
+
+    m->width = w; m->height = h; m->stride = stride; m->format = format;
+    m->pixels = (pool && pool->base && pool->base != MAP_FAILED)
+              ? (unsigned char *)pool->base + offset : NULL;
+    m->destroy_l.notify = bufmeta_destroy_handler;
+    wl_resource_add_destroy_listener(bres, &m->destroy_l);
+
+    wl_resource_set_implementation(bres, &buffer_impl, m, NULL);
+}
+
+static void shm_pool_destroy(struct wl_client *c, struct wl_resource *r)
+{ (void)c; wl_resource_destroy(r); }
+
+static void shm_pool_resize(struct wl_client *c, struct wl_resource *r, int32_t size)
+{ (void)c; (void)r; (void)size; /* 最小实现：不支持运行中扩容 */ }
+
+static const struct wl_shm_pool_interface shm_pool_impl = {
+    .create_buffer = shm_pool_create_buffer,
+    .destroy = shm_pool_destroy,
+    .resize = shm_pool_resize,
+};
+
+/* ================================================================
+ * wl_shm
+ * ================================================================ */
+static void shm_create_pool(struct wl_client *client, struct wl_resource *r,
+                            uint32_t id, int fd, int32_t size)
+{
+    (void)r; (void)client;
+    if (size <= 0) { close(fd); return; }
+
+    void *base = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) { close(fd); return; }
+
+    shm_pool_t *pool = calloc(1, sizeof(*pool));
+    if (!pool) { munmap(base, (size_t)size); close(fd); wl_client_post_no_memory(client); return; }
+    pool->base = base;
+    pool->size = (size_t)size;
+    pool->fd = dup(fd);
+    close(fd);
+
+    struct wl_resource *pr = wl_resource_create(client, &wl_shm_pool_interface, 1, id);
+    if (!pr) { shm_pool_res_destroy((struct wl_resource *)0); /* noop */ free(pool); return; }
+    wl_resource_set_implementation(pr, &shm_pool_impl, pool, shm_pool_res_destroy);
+}
+
+static const struct wl_shm_interface shm_impl = {
+    .create_pool = shm_create_pool,
+};
+
+/* ================================================================
+ * wl_surface
+ * ================================================================ */
+static void surface_release_buffer(ld_wl_surface_t *s)
+{
+    s->buffer_meta = NULL;
+    s->pixels = NULL;
+    s->buf_w = s->buf_h = 0;
+    s->mapped = false;
+}
+
+static void surface_destroy(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    ld_wl_surface_t *s = surf(r);
+    if (s) s->destroyed = true;
+    wl_resource_destroy(r);
+}
+
+static void surface_resource_destroy(struct wl_resource *r)
+{
+    ld_wl_surface_t *s = surf(r);
+    if (!s) return;
+    ld_wl_t *wl = s->owner;
+    /* 清理 callback */
+    ld_frame_cb_t *cb = s->callbacks;
+    while (cb) { ld_frame_cb_t *n = cb->next; wl_resource_destroy(cb->res); free(cb); cb = n; }
+    s->callbacks = NULL;
+    /* 从栈链表摘除 */
+    if (wl) {
+        ld_wl_surface_t **pp = &wl->surfaces;
+        while (*pp && *pp != s) pp = &(*pp)->next;
+        if (*pp == s) *pp = s->next;
+        if (wl->focused == s) wl->focused = NULL;
+        if (wl->pointer_focus == s) wl->pointer_focus = NULL;
+    }
+    /* 让 buffer meta 不再指回本 surface */
+    if (s->attached_meta) ((buf_meta_t *)s->attached_meta)->surface = NULL;
+    if (s->buffer_meta)  ((buf_meta_t *)s->buffer_meta)->surface = NULL;
+    free(s);
+}
+
+static void surface_attach(struct wl_client *c, struct wl_resource *r,
+                           struct wl_resource *buffer, int32_t x, int32_t y)
+{
+    (void)c; (void)x; (void)y;
+    ld_wl_surface_t *s = surf(r);
+    if (!s) return;
+    if (!buffer) { s->attached_meta = NULL; return; }
+    buf_meta_t *m = (buf_meta_t *)wl_resource_get_user_data(buffer);
+    if (!m) return;
+    m->surface = s;
+    s->attached_meta = m;
+}
+
+static void surface_damage(struct wl_client *c, struct wl_resource *r,
+                           int32_t x, int32_t y, int32_t w, int32_t h)
+{ (void)c;(void)r;(void)x;(void)y;(void)w;(void)h; /* 全屏重绘，忽略脏区 */ }
+
+static void surface_damage_buffer(struct wl_client *c, struct wl_resource *r,
+                                  int32_t x, int32_t y, int32_t w, int32_t h)
+{ (void)c;(void)r;(void)x;(void)y;(void)w;(void)h; }
+
+static void surface_frame(struct wl_client *c, struct wl_resource *r, uint32_t callback)
+{
+    struct wl_resource *cbres = wl_resource_create(c, &wl_callback_interface, 1, callback);
+    if (!cbres) { wl_client_post_no_memory(c); return; }
+    ld_wl_surface_t *s = surf(r);
+    if (!s) { wl_resource_destroy(cbres); return; }
+    ld_frame_cb_t *cb = calloc(1, sizeof(*cb));
+    if (!cb) { wl_resource_destroy(cbres); wl_client_post_no_memory(c); return; }
+    cb->res = cbres;
+    cb->next = s->callbacks;
+    s->callbacks = cb;
+}
+
+static void surface_set_opaque_region(struct wl_client *c, struct wl_resource *r,
+                                      struct wl_resource *region)
+{ (void)c;(void)r;(void)region; }
+
+static void surface_set_input_region(struct wl_client *c, struct wl_resource *r,
+                                     struct wl_resource *region)
+{ (void)c;(void)r;(void)region; }
+
+static void surface_commit(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    ld_wl_surface_t *s = surf(r);
+    if (!s || s->destroyed) return;
+    if (s->attached_meta) {
+        buf_meta_t *m = (buf_meta_t *)s->attached_meta;
+        s->buffer_meta = m;
+        s->pixels = m->pixels;
+        s->buf_w = m->width;
+        s->buf_h = m->height;
+        s->stride = m->stride;
+        s->format = m->format;
+        s->mapped = (m->pixels != NULL);
+        s->attached_meta = NULL;
+    }
+}
+
+static void surface_set_buffer_transform(struct wl_client *c, struct wl_resource *r, int32_t t)
+{ (void)c;(void)r;(void)t; }
+static void surface_set_buffer_scale(struct wl_client *c, struct wl_resource *r, int32_t sc)
+{ (void)c;(void)r;(void)sc; }
+static void surface_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y)
+{ (void)c;(void)r;(void)x;(void)y; }
+
+static const struct wl_surface_interface surface_impl = {
+    .destroy = surface_destroy,
+    .attach = surface_attach,
+    .damage = surface_damage,
+    .frame = surface_frame,
+    .set_opaque_region = surface_set_opaque_region,
+    .set_input_region = surface_set_input_region,
+    .commit = surface_commit,
+    .set_buffer_transform = surface_set_buffer_transform,
+    .set_buffer_scale = surface_set_buffer_scale,
+    .damage_buffer = surface_damage_buffer,
+    .offset = surface_offset,
+};
+
+/* ================================================================
+ * wl_compositor
+ * ================================================================ */
+static void compositor_create_surface(struct wl_client *client, struct wl_resource *r, uint32_t id)
+{
+    ld_wl_t *wl = (ld_wl_t *)wl_resource_get_user_data(r);
+    struct wl_resource *sres = wl_resource_create(client, &wl_surface_interface, 5, id);
+    if (!sres) { wl_client_post_no_memory(client); return; }
+    ld_wl_surface_t *s = calloc(1, sizeof(*s));
+    if (!s) { wl_resource_destroy(sres); wl_client_post_no_memory(client); return; }
+    s->resource = sres;
+    s->owner = wl;
+    s->x = 30; s->y = 64;
+    s->win_w = 0; s->win_h = 0; /* configure 时按屏幕比例给默认值 */
+    wl_resource_set_implementation(sres, &surface_impl, s, surface_resource_destroy);
+
+    ld_wl_surface_t **pp = &wl->surfaces;
+    while (*pp) pp = &(*pp)->next;
+    *pp = s;
+    wl->focused = s; /* 新窗口自动获得焦点 */
+}
+
+static void compositor_create_region(struct wl_client *client, struct wl_resource *r, uint32_t id)
+{
+    (void)client;(void)r;(void)id;
+}
+
+static const struct wl_compositor_interface compositor_impl = {
+    .create_surface = compositor_create_surface,
+    .create_region = compositor_create_region,
+};
+
+/* ================================================================
+ * xdg_positioner
+ * ================================================================ */
+static void pos_destroy(struct wl_client *c, struct wl_resource *r){ (void)c; wl_resource_destroy(r); }
+static void pos_set_size(struct wl_client *c, struct wl_resource *r,int32_t w,int32_t h){(void)c;(void)r;(void)w;(void)h;}
+static void pos_set_anchor_rect(struct wl_client *c, struct wl_resource *r,int32_t x,int32_t y,int32_t w,int32_t h){(void)c;(void)r;(void)x;(void)y;(void)w;(void)h;}
+static void pos_set_anchor(struct wl_client *c, struct wl_resource *r,uint32_t a){(void)c;(void)r;(void)a;}
+static void pos_set_gravity(struct wl_client *c, struct wl_resource *r,uint32_t g){(void)c;(void)r;(void)g;}
+static void pos_set_constraint(struct wl_client *c, struct wl_resource *r,uint32_t a){(void)c;(void)r;(void)a;}
+static void pos_set_offset(struct wl_client *c, struct wl_resource *r,int32_t x,int32_t y){(void)c;(void)r;(void)x;(void)y;}
+static void pos_set_reactive(struct wl_client *c, struct wl_resource *r){(void)c;(void)r;}
+static void pos_set_parent_size(struct wl_client *c, struct wl_resource *r,int32_t w,int32_t h){(void)c;(void)r;(void)w;(void)h;}
+static void pos_set_parent_configure(struct wl_client *c, struct wl_resource *r,uint32_t s){(void)c;(void)r;(void)s;}
+
+static const struct xdg_positioner_interface xdg_positioner_impl = {
+    .destroy = pos_destroy,
+    .set_size = pos_set_size,
+    .set_anchor_rect = pos_set_anchor_rect,
+    .set_anchor = pos_set_anchor,
+    .set_gravity = pos_set_gravity,
+    .set_constraint_adjustment = pos_set_constraint,
+    .set_offset = pos_set_offset,
+    .set_reactive = pos_set_reactive,
+    .set_parent_size = pos_set_parent_size,
+    .set_parent_configure = pos_set_parent_configure,
+};
+
+/* ================================================================
+ * xdg_toplevel
+ * ================================================================ */
+static void toplevel_destroy(struct wl_client *c, struct wl_resource *r){ (void)c; wl_resource_destroy(r); }
+static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r,struct wl_resource *p){(void)c;(void)r;(void)p;}
+static void toplevel_set_title(struct wl_client *c, struct wl_resource *r,const char *title)
+{ (void)c; ld_wl_surface_t *s=surf(r); if(s&&title) snprintf(s->title,sizeof(s->title),"%s",title); }
+static void toplevel_set_appid(struct wl_client *c, struct wl_resource *r,const char *id)
+{ (void)c; ld_wl_surface_t *s=surf(r); if(s&&id) snprintf(s->app_id,sizeof(s->app_id),"%s",id); }
+static void toplevel_show_menu(struct wl_client *c,struct wl_resource *r,struct wl_resource *seat,uint32_t serial,int32_t x,int32_t y){(void)c;(void)r;(void)seat;(void)serial;(void)x;(void)y;}
+static void toplevel_move(struct wl_client *c,struct wl_resource *r,struct wl_resource *s,uint32_t serial){(void)c;(void)r;(void)s;(void)serial;}
+static void toplevel_resize(struct wl_client *c,struct wl_resource *r,struct wl_resource *s,uint32_t serial,uint32_t edges){(void)c;(void)r;(void)s;(void)serial;(void)edges;}
+static void toplevel_set_max(struct wl_client *c,struct wl_resource *r,int32_t w,int32_t h){(void)c;(void)r;(void)w;(void)h;}
+static void toplevel_set_min(struct wl_client *c,struct wl_resource *r,int32_t w,int32_t h){(void)c;(void)r;(void)w;(void)h;}
+static void toplevel_set_maximized(struct wl_client *c,struct wl_resource *r){(void)c;(void)r;}
+static void toplevel_unset_maximized(struct wl_client *c,struct wl_resource *r){(void)c;(void)r;}
+static void toplevel_set_fullscreen(struct wl_client *c,struct wl_resource *r,struct wl_resource *o){(void)c;(void)r;(void)o;}
+static void toplevel_unset_fullscreen(struct wl_client *c,struct wl_resource *r){(void)c;(void)r;}
+static void toplevel_set_minimized(struct wl_client *c,struct wl_resource *r)
+{ (void)c; ld_wl_surface_t *s=surf(r); if(s) s->mapped=false; }
+
+static const struct xdg_toplevel_interface xdg_toplevel_impl = {
+    .destroy = toplevel_destroy,
+    .set_parent = toplevel_set_parent,
+    .set_title = toplevel_set_title,
+    .set_app_id = toplevel_set_appid,
+    .show_window_menu = toplevel_show_menu,
+    .move = toplevel_move,
+    .resize = toplevel_resize,
+    .set_max_size = toplevel_set_max,
+    .set_min_size = toplevel_set_min,
+    .set_maximized = toplevel_set_maximized,
+    .unset_maximized = toplevel_unset_maximized,
+    .set_fullscreen = toplevel_set_fullscreen,
+    .unset_fullscreen = toplevel_unset_fullscreen,
+    .set_minimized = toplevel_set_minimized,
+};
+
+/* ================================================================
+ * xdg_surface
+ * ================================================================ */
+static void xdg_surface_configure(ld_wl_surface_t *s)
+{
+    if (!s->xdg_toplevel_res || !s->xdg_surface_res || !s->owner) return;
+    ld_wl_t *wl = s->owner;
+    int w = s->win_w > 0 ? s->win_w : wl->width * 55 / 100;
+    int h = s->win_h > 0 ? s->win_h : wl->height * 45 / 100;
+    xdg_toplevel_send_configure(s->xdg_toplevel_res, w, h, NULL);
+    uint32_t serial = next_serial(wl);
+    xdg_surface_send_configure(s->xdg_surface_res, serial);
+    s->pending_configure_serial = serial;
+}
+
+static void xdg_surf_destroy(struct wl_client *c, struct wl_resource *r){ (void)c; wl_resource_destroy(r); }
+static void xdg_surf_get_toplevel(struct wl_client *client, struct wl_resource *r, uint32_t id)
+{
+    ld_wl_surface_t *s = surf(r);
+    if (!s) return;
+    struct wl_resource *tr = wl_resource_create(client, &xdg_toplevel_interface, 7, id);
+    if (!tr) { wl_client_post_no_memory(client); return; }
+    /* xdg_toplevel 回调的 user_data 也用 surface */
+    wl_resource_set_implementation(tr, &xdg_toplevel_impl, s, NULL);
+    s->xdg_toplevel_res = tr;
+    xdg_surface_configure(s);
+}
+static void xdg_surf_get_popup(struct wl_client *c,struct wl_resource *r,uint32_t id,struct wl_resource *p,struct wl_resource *pos){(void)c;(void)r;(void)id;(void)p;(void)pos;}
+static void xdg_surf_set_geometry(struct wl_client *c,struct wl_resource *r,int32_t x,int32_t y,int32_t w,int32_t h)
+{ (void)c;(void)x;(void)y; ld_wl_surface_t *s=surf(r); if(s&&w>0&&h>0){s->win_w=w;s->win_h=h;} }
+static void xdg_surf_ack(struct wl_client *c, struct wl_resource *r, uint32_t serial)
+{ (void)c; ld_wl_surface_t *s=surf(r); if(s&&serial==s->pending_configure_serial) s->configure_acked=true; }
+
+static const struct xdg_surface_interface xdg_surface_impl = {
+    .destroy = xdg_surf_destroy,
+    .get_toplevel = xdg_surf_get_toplevel,
+    .get_popup = xdg_surf_get_popup,
+    .set_window_geometry = xdg_surf_set_geometry,
+    .ack_configure = xdg_surf_ack,
+};
+
+/* ================================================================
+ * xdg_wm_base
+ * ================================================================ */
+static void xdg_pong(struct wl_client *c, struct wl_resource *r,uint32_t serial){(void)c;(void)r;(void)serial;}
+static void xdg_wm_destroy(struct wl_client *c, struct wl_resource *r){ (void)c; wl_resource_destroy(r); }
+static void xdg_wm_create_pos(struct wl_client *client, struct wl_resource *r,uint32_t id)
+{ (void)r;
+    struct wl_resource *pr = wl_resource_create(client,&xdg_positioner_interface,7,id);
+    if(!pr){wl_client_post_no_memory(client);return;}
+    wl_resource_set_implementation(pr,&xdg_positioner_impl,NULL,NULL);
+}
+static void xdg_wm_get_xdg_surface(struct wl_client *client, struct wl_resource *r,
+                                   uint32_t id, struct wl_resource *surface)
+{
+    (void)r;
+    ld_wl_surface_t *s = surf(surface);
+    if (!s) return;
+    struct wl_resource *xr = wl_resource_create(client,&xdg_surface_interface,7,id);
+    if(!xr){wl_client_post_no_memory(client);return;}
+    wl_resource_set_implementation(xr,&xdg_surface_impl,s,NULL);
+    s->xdg_surface_res = xr;
+}
+static const struct xdg_wm_base_interface xdg_wm_base_impl = {
+    .destroy = xdg_wm_destroy,
+    .pong = xdg_pong,
+    .create_positioner = xdg_wm_create_pos,
+    .get_xdg_surface = xdg_wm_get_xdg_surface,
+};
+
+/* ================================================================
+ * wl_seat
+ * ================================================================ */
+static void seat_get_pointer(struct wl_client *client,struct wl_resource *r,uint32_t id)
+{
+    struct wl_resource *pr = wl_resource_create(client,&wl_pointer_interface,5,id);
+    if(!pr){wl_client_post_no_memory(client);return;}
+    wl_resource_set_implementation(pr,NULL,NULL,NULL);
+    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->pointer_res=pr;
+}
+static void seat_get_keyboard(struct wl_client *client,struct wl_resource *r,uint32_t id)
+{
+    struct wl_resource *kr = wl_resource_create(client,&wl_keyboard_interface,5,id);
+    if(!kr){wl_client_post_no_memory(client);return;}
+    wl_resource_set_implementation(kr,NULL,NULL,NULL);
+    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->keyboard_res=kr;
+}
+static void seat_get_touch(struct wl_client *client,struct wl_resource *r,uint32_t id)
+{
+    struct wl_resource *tr = wl_resource_create(client,&wl_touch_interface,5,id);
+    if(!tr){wl_client_post_no_memory(client);return;}
+    wl_resource_set_implementation(tr,NULL,NULL,NULL);
+    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->touch_res=tr;
+}
+static void seat_release(struct wl_client *c,struct wl_resource *r){(void)c;wl_resource_destroy(r);}
+static const struct wl_seat_interface seat_impl = {
+    .get_pointer = seat_get_pointer,
+    .get_keyboard = seat_get_keyboard,
+    .get_touch = seat_get_touch,
+    .release = seat_release,
+};
+
+/* ================================================================
+ * wl_output
+ * ================================================================ */
+static void output_release(struct wl_client *c,struct wl_resource *r){(void)c;wl_resource_destroy(r);}
+static const struct wl_output_interface output_impl = { .release = output_release };
+
+/* ================================================================
+ * 全局绑定
+ * ================================================================ */
+static void bind_compositor(struct wl_client *client,void *data,uint32_t ver,uint32_t id)
+{
+    (void)ver;
+    struct wl_resource *r=wl_resource_create(client,&wl_compositor_interface,5,id);
+    wl_resource_set_implementation(r,&compositor_impl,data,NULL);
+}
+static void bind_shm(struct wl_client *client,void *data,uint32_t ver,uint32_t id)
+{
+    (void)ver;(void)data;
+    struct wl_resource *r=wl_resource_create(client,&wl_shm_interface,1,id);
+    wl_resource_set_implementation(r,&shm_impl,NULL,NULL);
+    wl_shm_send_format(r,WL_SHM_FORMAT_ARGB8888);
+    wl_shm_send_format(r,WL_SHM_FORMAT_XRGB8888);
+}
+static void bind_seat(struct wl_client *client,void *data,uint32_t ver,uint32_t id)
+{
+    (void)ver;
+    struct wl_resource *r=wl_resource_create(client,&wl_seat_interface,5,id);
+    wl_resource_set_implementation(r,&seat_impl,data,NULL);
+    wl_seat_send_capabilities(r,WL_SEAT_CAPABILITY_POINTER|WL_SEAT_CAPABILITY_TOUCH|WL_SEAT_CAPABILITY_KEYBOARD);
+}
+static void bind_output(struct wl_client *client,void *data,uint32_t ver,uint32_t id)
+{
+    (void)ver;
+    ld_wl_t *wl=(ld_wl_t*)data;
+    struct wl_resource *r=wl_resource_create(client,&wl_output_interface,2,id);
+    wl_resource_set_implementation(r,&output_impl,wl,NULL);
+    wl_output_send_geometry(r,0,0,96,96,WL_OUTPUT_SUBPIXEL_UNKNOWN,
+                            "lite","lite-desktop",WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(r,WL_OUTPUT_MODE_CURRENT|WL_OUTPUT_MODE_PREFERRED,
+                        wl->width,wl->height,60000);
+    wl_output_send_done(r);
+}
+static void bind_xdg_wm(struct wl_client *client,void *data,uint32_t ver,uint32_t id)
+{
+    (void)data;(void)ver;
+    struct wl_resource *r=wl_resource_create(client,&xdg_wm_base_interface,7,id);
+    wl_resource_set_implementation(r,&xdg_wm_base_impl,NULL,NULL);
+    xdg_wm_base_send_ping(r,1);
+}
+
+/* ================================================================
+ * 软件合成：把 ARGB8888/XRGB8888 buffer blit 到 ld_fb
+ * ================================================================ */
+static void blit_surface(ld_fb_t *fb, ld_wl_surface_t *s)
+{
+    if (!s->pixels || s->buf_w <= 0 || s->buf_h <= 0 || s->stride <= 0) return;
+    const uint8_t *src = (const uint8_t *)s->pixels;
+    int sw = s->buf_w, sh = s->buf_h, ss = s->stride;
+    bool opaque = (s->format == WL_SHM_FORMAT_XRGB8888);
+
+    for (int y = 0; y < sh; y++) {
+        int fy = s->y + y;
+        if (fy < 0 || fy >= (int)fb->height) continue;
+        const uint8_t *srow = src + (size_t)y * ss;
+        uint8_t *drow = fb->pixels + (size_t)fy * fb->stride;
+        for (int x = 0; x < sw; x++) {
+            int fx = s->x + x;
+            if (fx < 0 || fx >= (int)fb->width) continue;
+            uint8_t B = srow[x*4+0], G = srow[x*4+1], R = srow[x*4+2];
+            uint8_t A = opaque ? 0xff : srow[x*4+3];
+            uint8_t *d = drow + (size_t)fx * 4;
+            if (A == 0xff) {
+                d[0]=B; d[1]=G; d[2]=R; d[3]=0xff;
+            } else if (A) {
+                d[0]=(uint8_t)((B*A + d[0]*(255-A))/255);
+                d[1]=(uint8_t)((G*A + d[1]*(255-A))/255);
+                d[2]=(uint8_t)((R*A + d[2]*(255-A))/255);
+            }
+        }
+    }
+}
+
+/* ================================================================
+ * 对外 API
+ * ================================================================ */
+ld_wl_t *ld_wl_create(int width, int height, const char *socket_name)
+{
+    ld_wl_t *wl = calloc(1, sizeof(*wl));
+    if (!wl) return NULL;
+    wl->width = width; wl->height = height; wl->touch_id = -1;
+
+    wl->display = wl_display_create();
+    if (!wl->display) { free(wl); return NULL; }
+
+    const char *name = NULL;
+    if (socket_name && socket_name[0]) {
+        /* wl_display_add_socket 返回 0 成功 / -1 失败，名字就是传入的 name */
+        if (wl_display_add_socket(wl->display, socket_name) == 0)
+            name = socket_name;
+    } else {
+        name = wl_display_add_socket_auto(wl->display); /* 返回 "wayland-N" */
+    }
+    if (!name) { wl_display_destroy(wl->display); free(wl); return NULL; }
+    snprintf(wl->socket_name, sizeof(wl->socket_name), "%s", name);
+
+    wl_global_create(wl->display, &wl_compositor_interface, 5, wl, bind_compositor);
+    wl_global_create(wl->display, &wl_shm_interface, 1, wl, bind_shm);
+    wl_global_create(wl->display, &wl_seat_interface, 5, wl, bind_seat);
+    wl_global_create(wl->display, &wl_output_interface, 2, wl, bind_output);
+    wl_global_create(wl->display, &xdg_wm_base_interface, 7, wl, bind_xdg_wm);
+
+    return wl;
+}
+
+void ld_wl_destroy(ld_wl_t *wl)
+{
+    if (!wl) return;
+    if (wl->display) wl_display_destroy(wl->display);
+    free(wl);
+}
+
+const char *ld_wl_socket_name(ld_wl_t *wl) { return wl ? wl->socket_name : NULL; }
+
+void ld_wl_dispatch(ld_wl_t *wl, int timeout_ms)
+{
+    if (!wl || !wl->display) return;
+    wl_event_loop_dispatch(wl_display_get_event_loop(wl->display), timeout_ms);
+    wl_display_flush_clients(wl->display);
+}
+
+int ld_wl_composite(ld_wl_t *wl, ld_fb_t *fb)
+{
+    if (!wl) return 0;
+    int n = 0;
+    for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) {
+        if (s->destroyed || !s->mapped) continue;
+        blit_surface(fb, s);
+        n++;
+    }
+    return n;
+}
+
+void ld_wl_send_frames(ld_wl_t *wl)
+{
+    if (!wl) return;
+    for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) {
+        ld_frame_cb_t *cb = s->callbacks;
+        s->callbacks = NULL;
+        while (cb) {
+            ld_frame_cb_t *next = cb->next;
+            wl_callback_send_done(cb->res, next_serial(wl));
+            wl_resource_destroy(cb->res);
+            free(cb);
+            cb = next;
+        }
+    }
+    wl_display_flush_clients(wl->display);
+}
+
+static ld_wl_surface_t *hit_test(ld_wl_t *wl, float x, float y)
+{
+    ld_wl_surface_t *hit = NULL;
+    for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) {
+        if (s->destroyed || !s->mapped || s->buf_w <= 0) continue;
+        if (x >= s->x && x < s->x + s->buf_w && y >= s->y && y < s->y + s->buf_h)
+            hit = s; /* 取最上层命中 */
+    }
+    return hit;
+}
+
+bool ld_wl_touch(ld_wl_t *wl, int action, float x, float y)
+{
+    if (!wl) return false;
+    ld_wl_surface_t *s = hit_test(wl, x, y);
+    if (action == 0) { /* DOWN：更新焦点 */
+        if (s) { wl->focused = s; wl->pointer_focus = s; }
+    }
+    if (!s) return false;
+
+    uint32_t serial = next_serial(wl);
+    wl_fixed_t lx = wl_fixed_from_double((double)(x - s->x));
+    wl_fixed_t ly = wl_fixed_from_double((double)(y - s->y));
+
+    if (wl->touch_res) {
+        if (action == 0) {
+            wl_touch_send_down(wl->touch_res, serial, 0, s->resource, 0, lx, ly);
+            wl_touch_send_frame(wl->touch_res);
+        } else if (action == 2) {
+            wl_touch_send_motion(wl->touch_res, 0, 0, lx, ly);
+            wl_touch_send_frame(wl->touch_res);
+        } else if (action == 1) {
+            wl_touch_send_up(wl->touch_res, next_serial(wl), 0, 0);
+            wl_touch_send_frame(wl->touch_res);
+        }
+    } else if (wl->pointer_res) {
+        if (action == 0 || action == 2)
+            wl_pointer_send_motion(wl->pointer_res, 0, lx, ly);
+        if (action == 0)
+            wl_pointer_send_button(wl->pointer_res, next_serial(wl), 0, 0x110, WL_POINTER_BUTTON_STATE_PRESSED);
+        if (action == 1)
+            wl_pointer_send_button(wl->pointer_res, next_serial(wl), 0, 0x110, WL_POINTER_BUTTON_STATE_RELEASED);
+    }
+    wl_display_flush_clients(wl->display);
+    return true;
+}
+
+bool ld_wl_has_windows(ld_wl_t *wl)
+{
+    if (!wl) return false;
+    for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next)
+        if (!s->destroyed && s->mapped) return true;
+    return false;
+}

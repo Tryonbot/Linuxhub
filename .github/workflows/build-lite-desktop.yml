@@ -1,8 +1,11 @@
 name: build lite-desktop
 
-# 云端编译自研轻量桌面 compositor（纯 C，交叉编译 ARM64）。
-# 与 APK 构建无关，不需要 Android SDK/NDK，只需 gcc-aarch64-linux-gnu。
-# 同时跑离屏渲染测试，确保每次提交绘制/交互逻辑没退化。
+# 云端编译自研轻量桌面 compositor（含内嵌 Wayland compositor）。
+# 交叉编译 ARM64，不依赖 Android SDK/NDK/wlroots，只需:
+#   - gcc-aarch64-linux-gnu（交叉工具链）
+#   - libwayland-server-dev / libwayland-client-dev（本地 x86 头文件与库，用于测试）
+# 协议胶水代码已随仓库提交（protocol/），aarch64 运行库在 vendor/wayland/lib/，
+# 因此交叉编译本身只需要交叉编译器。
 on:
   push:
     branches: [lite-desktop]
@@ -17,18 +20,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 安装交叉编译工具链
+      - name: 安装编译依赖
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu \
+            libwayland-server-dev libwayland-client-dev
+
+      - name: 校验协议代码与 vendored 运行库齐全
+        working-directory: lite-desktop
+        run: |
+          test -s protocol/wayland-protocol.c
+          test -s protocol/xdg-shell-protocol.c
+          test -s vendor/wayland/lib/libwayland-server.so.0.22.0
+          test -s vendor/wayland/lib/libffi.so.8.1.4
+          echo "协议代码与 aarch64 Wayland 库齐全"
 
       - name: 离屏渲染与交互自检（本地 x86）
         working-directory: lite-desktop
         run: |
-          cc -O2 -std=c11 -Wall -Iinclude -Isrc \
+          cc -O2 -std=c11 -Wall -Iinclude -Iprotocol \
              src/ld_gfx.c src/ld_shell.c tests/render_test.c -o /tmp/render_test
           /tmp/render_test | tee /tmp/render_result.txt
           grep -q "moved=YES" /tmp/render_result.txt || { echo "触摸拖动断言失败"; exit 1; }
+
+      - name: Wayland 端到端自检（真实客户端 → compositor → framebuffer）
+        working-directory: lite-desktop
+        run: |
+          cc -O2 -std=c11 -D_GNU_SOURCE -Iinclude -Iprotocol \
+             tests/wayland_test.c src/ld_wayland.c src/ld_gfx.c \
+             protocol/wayland-protocol.c protocol/xdg-shell-protocol.c \
+             -o /tmp/wayland_test -lwayland-client -lwayland-server
+          timeout 30 /tmp/wayland_test | tee /tmp/wl_result.txt
+          grep -q "RESULT: PASS" /tmp/wl_result.txt || { echo "Wayland 端到端测试失败"; exit 1; }
 
       - name: 交叉编译 ARM64 产物
         working-directory: lite-desktop
@@ -38,15 +62,17 @@ jobs:
         working-directory: lite-desktop
         run: |
           file bin/lite-desktop
+          echo "-- NEEDED --"
           aarch64-linux-gnu-readelf -d bin/lite-desktop | grep NEEDED
           test -s bin/lite-desktop
-          # 必须是 glibc ELF（Ubuntu rootfs），不能是 Android Bionic 产物
           INTERP=$(aarch64-linux-gnu-readelf -l bin/lite-desktop | grep -o '/lib/ld-linux-aarch64.so.1' | head -1)
           test "$INTERP" = "/lib/ld-linux-aarch64.so.1" || {
-            echo "产物解释器错误: $INTERP（需要 glibc ld-linux-aarch64.so.1，不是 Android linker）"; exit 1; }
+            echo "产物解释器错误: $INTERP（需要 glibc ld-linux-aarch64.so.1）"; exit 1; }
           aarch64-linux-gnu-readelf -d bin/lite-desktop | grep -q 'libc.so.6' || {
             echo "产物缺少 glibc 依赖 libc.so.6"; exit 1; }
-          echo "产物校验通过：glibc ARM64 ELF"
+          aarch64-linux-gnu-readelf -d bin/lite-desktop | grep -q 'libwayland-server.so.0' || {
+            echo "产物缺少 libwayland-server.so.0 依赖"; exit 1; }
+          echo "产物校验通过：glibc ARM64 ELF + Wayland compositor"
 
       - name: 上传 ARM64 二进制
         uses: actions/upload-artifact@v4

@@ -1,0 +1,96 @@
+/* ld_wayland.h - 内嵌 Wayland compositor。
+ *
+ * lite-desktop 不只是"静态卡片"：它是真正的最小 Wayland 合成器，
+ * 复用软件光栅化 (ld_fb) 把客户端 surface 合成到 WD dmabuf。
+ * 原生 Wayland 客户端 (GTK/Qt/SDL/简单 C) 设 WAYLAND_DISPLAY 指向
+ * 本合成器 socket，即可开窗、收 configure、提交 shm buffer 出画。
+ *
+ * 依赖：libwayland-server（官方 rootfs 自带 1.22.0），无 wlroots、无 X11、
+ * 无 GBM/EGL，全部 CPU 合成，契合"占用少 + 移动优化"。
+ */
+#ifndef LD_WAYLAND_H
+#define LD_WAYLAND_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "ld_gfx.h"
+
+struct wl_display;
+struct wl_resource;
+struct ld_wl;
+
+typedef struct ld_frame_cb {
+    struct wl_resource *res;
+    struct ld_frame_cb *next;
+} ld_frame_cb_t;
+
+/* 一个已提交的 Wayland surface（窗口内容） */
+typedef struct ld_wl_surface {
+    struct wl_resource *resource;      /* wl_surface 资源 */
+    struct ld_wl *owner;               /* 所属 compositor */
+
+    void  *attached_meta;              /* attach 但尚未 commit 的 buffer meta */
+    void  *buffer_meta;                /* 已 commit 的 buffer meta（借用指针） */
+
+    const void *pixels;                /* 当前显示像素（来自 buffer_meta） */
+    int    buf_w, buf_h;               /* buffer 像素尺寸 */
+    int    stride;                     /* 每行字节数 */
+    uint32_t format;                   /* WL_SHM_FORMAT_* */
+
+    int    x, y;                       /* 合成到 framebuffer 的位置 */
+    int    win_w, win_h;               /* xdg_toplevel configure 的期望尺寸 */
+    bool   mapped;                     /* 已 commit 且 attach 了 buffer */
+    bool   destroyed;
+
+    struct wl_resource *xdg_surface_res;
+    struct wl_resource *xdg_toplevel_res;
+    uint32_t pending_configure_serial;
+    bool     configure_acked;
+    char     title[128];
+    char     app_id[128];
+
+    ld_frame_cb_t *callbacks;          /* 待触发的 frame callback 链表 */
+
+    struct ld_wl_surface *next;
+} ld_wl_surface_t;
+
+typedef struct ld_wl {
+    struct wl_display *display;
+    char   socket_name[64];
+    int    width, height;
+    uint32_t serial;
+
+    ld_wl_surface_t *surfaces;         /* 栈序：表尾为最上层 */
+    ld_wl_surface_t *focused;
+
+    struct wl_resource *seat_res;
+    struct wl_resource *pointer_res;
+    struct wl_resource *keyboard_res;
+    struct wl_resource *touch_res;
+    ld_wl_surface_t *pointer_focus;
+    int  touch_id;
+} ld_wl_t;
+
+/* 创建 compositor 并监听 socket。socket_name 为 NULL 时自动选择 wayland-N。 */
+ld_wl_t *ld_wl_create(int width, int height, const char *socket_name);
+void     ld_wl_destroy(ld_wl_t *wl);
+
+/* 实际监听的 socket 名称（用于设置 WAYLAND_DISPLAY） */
+const char *ld_wl_socket_name(ld_wl_t *wl);
+
+/* 非阻塞派发一次客户端请求（WD 事件循环每帧调用）。timeout_ms=0 只处理排队请求。 */
+void ld_wl_dispatch(ld_wl_t *wl, int timeout_ms);
+
+/* 把所有已 map 的 surface 按栈序合成到 fb（调用方已 clear 背景）。返回绘制数量。 */
+int ld_wl_composite(ld_wl_t *wl, ld_fb_t *fb);
+
+/* 合成完成后给客户端发送 frame callback，驱动下一帧。 */
+void ld_wl_send_frames(ld_wl_t *wl);
+
+/* 把屏幕坐标触摸转发给命中窗口。action: 0=DOWN 1=UP 2=MOVE。 */
+bool ld_wl_touch(ld_wl_t *wl, int action, float x, float y);
+
+/* 是否有已映射客户端窗口 */
+bool ld_wl_has_windows(ld_wl_t *wl);
+
+#endif

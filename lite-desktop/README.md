@@ -28,19 +28,24 @@ glibc ABI 不兼容。`lite-desktop` 换了一条根本不同的路：
    官方头文件 `anland_scene.h` 原文写明它"故意不含 Qt/GObject/Rust/Android 类型，
    让每个 DE 翻译成同一套契约"——即为自研 compositor 预留。
 
-2. **不需要 GPU/EGL/GBM**。官方冒烟桩 `wd-producer-stub.c` 证明：线性 ABGR8888 的
-   dma-buf 可以直接 `mmap` 用 CPU 写像素。本骨架沿用这条最简路径——这正是"占用少、
-   移动优化"的关键：没有合成器进程、没有 GPU 栈、没有 Wayland/X11、没有 D-Bus session。
+2. **不需要 GPU/EGL/GBM/wlroots**。官方冒烟桩 `wd-producer-stub.c` 证明：线性 ABGR8888 的
+   dma-buf 可以直接 `mmap` 用 CPU 写像素。本骨架沿用这条最简路径——没有独立合成器进程、
+   没有 GPU 栈、没有 X11、没有 D-Bus session。但**内嵌了一个最小 Wayland compositor**
+   （见 `WAYLAND.md`）：复用镜像自带的 `libwayland-server`，让原生 GTK/Qt/SDL 客户端能开窗出画，
+   而不需要引入 wlroots 这类重型依赖。
 
-3. **产物极小、依赖极少**。交叉编译出的 ARM64 二进制 **74KB**，动态依赖只有
-   `libc.so.6` 和 `ld-linux-aarch64.so.1`，两者在官方镜像中都已确认存在。
+3. **产物极小、依赖极少**。交叉编译出的 ARM64 二进制约 **82KB**，动态依赖
+   `libwayland-server.so.0`、`libc.so.6`、`ld-linux-aarch64.so.1`，全部在官方镜像中已确认存在
+   （`libwayland-server` 再依赖 `libffi.so.8`，同样随镜像自带）。
 
 ## 已完成的验证
 
 - ✅ 本地 x86 编译：无警告、无错误
 - ✅ 离屏渲染测试：状态栏 / 窗口卡片 / 文字 / dock 全部正确出图（`tests/*.png`）
 - ✅ 触摸交互测试：点击标题栏 + 拖动，断言窗口坐标确实改变（`moved=YES`）
-- ✅ ARM64 交叉编译：产出 `bin/lite-desktop`（ELF aarch64，74KB）
+- ✅ **Wayland 端到端测试**：真实客户端连 socket → 建 surface → 提交红色 shm buffer →
+     compositor 合成后 framebuffer 检测出红块（`RESULT: PASS`，`tests/wayland_test.c`）
+- ✅ ARM64 交叉编译：产出 `bin/lite-desktop`（ELF aarch64，约 82KB，含 Wayland compositor）
 - ✅ 依赖兼容性：二进制所需动态库在官方 rootfs 镜像中逐一确认存在
 - ✅ 无 daemon 时的行为：优雅报错退出，不崩溃
 
@@ -49,20 +54,25 @@ glibc ABI 不兼容。`lite-desktop` 换了一条根本不同的路：
 ```
 lite-desktop/
 ├── src/
-│   ├── main.c          # 事件循环：连 daemon → 取 dmabuf → 渲染 → 上屏 → 处理输入
+│   ├── main.c          # 事件循环：连 daemon → 派发 Wayland → 合成 → 上屏 → 输入
 │   ├── ld_gfx.c        # 纯软件光栅化（矩形/圆角/5x7 点阵字体/alpha 混合）
-│   └── ld_shell.c      # 极简 shell：窗口栈、焦点、拖动、dock
-├── include/            # 头文件
-├── vendor/             # 从 HuskWD 引入的核心呈现链（display_producer.c + socket_utils.c）
-│   ├── producer/
-│   └── common/
+│   ├── ld_shell.c      # 极简 shell：窗口栈、焦点、拖动、dock
+│   └── ld_wayland.c    # 内嵌 Wayland compositor（surface/shm/seat/xdg-shell）
+├── include/            # 头文件（含 ld_wayland.h）
+├── protocol/           # wayland-scanner 生成的协议胶水（wayland + xdg-shell）
+├── vendor/
+│   ├── producer/       # 从 HuskWD 引入的 WD 呈现链（display_producer.c）
+│   ├── common/         # socket_utils.c + protocol.h
+│   └── wayland/lib/    # 从官方镜像提取的 aarch64 libwayland-server/libffi（交叉链接用）
 ├── session/
 │   └── lite-session.sh # 容器内会话脚本模板（替代 gnome-shell 会话）
 ├── scripts/
-│   └── build-aarch64.sh# ARM64 交叉编译脚本
+│   └── build-aarch64.sh# ARM64 交叉编译脚本（含 Wayland 链接与 ELF 校验）
 ├── tests/
 │   ├── render_test.c   # 离屏渲染 + 触摸交互测试
+│   ├── wayland_test.c  # Wayland 端到端测试（真实客户端 → 合成 → 像素断言）
 │   └── frame_*.png     # 渲染效果预览
+├── WAYLAND.md          # Wayland compositor 设计、协议支持与部署说明
 └── Makefile            # 本地编译（验证用）
 ```
 

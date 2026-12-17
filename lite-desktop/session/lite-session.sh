@@ -16,16 +16,19 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 export HOME="${HOME:-/home/husk}"
 export USER="${USER:-husk}"
 export LOGNAME="${LOGNAME:-husk}"
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 
 # 呈现链 socket：宿主 WdBridge 在容器启动时通过环境变量注入。
 # 默认值与官方 HuskWD 一致（/run/husk/display.sock）。
 : "${HUSK_WD_SOCKET:=/run/husk/display.sock}"
 export HUSK_WD_SOCKET
 
-# lite-desktop 不需要 Wayland/X11、不需要 D-Bus session、不需要 GPU。
-# 直接连 WD socket，纯 CPU 合成到 dma-buf。
-unset WAYLAND_DISPLAY
-export XDG_SESSION_TYPE=tty
+# lite-desktop 内嵌最小 Wayland compositor，会在 $XDG_RUNTIME_DIR 下创建
+# wayland socket（默认 wayland-0）。无需 X11 / D-Bus session / GPU / wlroots。
+# compositor 进程启动后会自行 setenv WAYLAND_DISPLAY，这里设置 XDG_* 供客户端识别。
+export LITE_WAYLAND_SOCKET="${LITE_WAYLAND_SOCKET:-wayland-0}"
+export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=LiteDesktop
 export DESKTOP_SESSION=litedesktop
 

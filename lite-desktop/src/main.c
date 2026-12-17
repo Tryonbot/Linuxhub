@@ -1,18 +1,15 @@
-/* lite-desktop — 自研极简移动桌面，运行在 LinuxHub 容器内。
+/* lite-desktop — 自研极简移动桌面 + 内嵌 Wayland compositor，运行在 LinuxHub 容器内。
  *
  * 呈现链（Anland / WD）：
  *   本程序 guest → /run/husk/display.sock → 宿主 libhusk_wd.so → Android 上屏
  *
- * 设计原则：
- *   - 不依赖任何第三方 compositor（无 GNOME/Mutter/KWin/wlroots）
- *   - 纯 CPU 软件渲染，mmap 线性 dma-buf，无需 /dev/dri、EGL、GBM
- *   - 触摸输入是 20 字节定长协议，直接驱动 shell
+ * Wayland：
+ *   本程序同时是一个最小 Wayland compositor，监听 wayland socket（默认 wayland-0）。
+ *   原生客户端 (GTK/Qt/SDL/) 设 WAYLAND_DISPLAY 后连接，开窗并提交 shm buffer，
+ *   由本程序软件合成到 WD dmabuf。
  *
- * 事件循环严格遵循官方 tools/probe/wd-producer-stub.c 的调用顺序。
+ * 设计原则：不依赖 GNOME/Mutter/KWin/wlroots；纯 CPU 渲染，占用极小。
  */
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,95 +17,90 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/mman.h>
-#include <errno.h>
 
-#include "display_producer.h"   /* vendor/producer */
-#include "protocol.h"           /* vendor/common */
 #include "ld_gfx.h"
 #include "ld_shell.h"
+#include "ld_wayland.h"
+#include "display_producer.h"
+#include "protocol.h"
 
-static volatile sig_atomic_t g_stop = 0;
-static void on_signal(int s) { (void)s; g_stop = 1; }
-
-static int64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
+static volatile int g_running = 1;
+static void on_sigint(int s) { (void)s; g_running = 0; }
 
 int main(int argc, char **argv)
 {
-    const char *sock = (argc > 1) ? argv[1] : "/run/husk/display.sock";
-    int max_seconds = (argc > 2) ? atoi(argv[2]) : 0; /* 0 = 无限，>0 = 演示秒数 */
+    signal(SIGINT, on_sigint);
+    signal(SIGTERM, on_sigint);
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    /* argv[1] 保持兼容：WD 呈现链 socket 路径（会话脚本传入 HUSK_WD_SOCKET）。
+     * Wayland socket 名走环境变量 LITE_WAYLAND_SOCKET，默认 wayland-0。 */
+    const char *wd_socket = (argc >= 2 && argv[1][0]) ? argv[1] : "/run/husk/display.sock";
+    const char *wl_socket = getenv("LITE_WAYLAND_SOCKET");
+    if (!wl_socket || !wl_socket[0]) wl_socket = "wayland-0";
 
-    fprintf(stderr, "[lite-desktop] connecting to %s\n", sock);
-
+    /* ---- 连接 WD 呈现链 daemon ---- */
     display_ctx *ctx = NULL;
-    if (connect_to_deamon(&ctx, sock) < 0 || !ctx) {
-        fprintf(stderr, "[lite-desktop] FATAL: connect_to_deamon failed\n");
+    if (connect_to_deamon(&ctx, wd_socket) < 0 || !ctx) {
+        fprintf(stderr, "[lite-desktop] cannot connect to WD daemon at %s\n", wd_socket);
         return 1;
     }
 
     uint32_t w = 0, h = 0, fmt = 0, refresh = 0;
     if (get_screen_info(ctx, &w, &h, &fmt, &refresh) < 0 || !w || !h) {
-        fprintf(stderr, "[lite-desktop] FATAL: no screen info from consumer\n");
+        fprintf(stderr, "[lite-desktop] invalid screen info\n");
         disconnect(ctx);
         return 1;
     }
-    fprintf(stderr, "[lite-desktop] screen %ux%u fmt=0x%x refresh=%u bufs=%d\n",
-            w, h, fmt, refresh, get_buf_count(ctx));
+    fprintf(stderr, "[lite-desktop] screen %ux%u\n", w, h);
 
-    /* 初始化桌面 shell */
+    /* ---- 启动内嵌 Wayland compositor ---- */
+    ld_wl_t *wl = ld_wl_create((int)w, (int)h, wl_socket);
+    if (!wl) {
+        fprintf(stderr, "[lite-desktop] failed to create Wayland compositor\n");
+        disconnect(ctx);
+        return 1;
+    }
+    setenv("WAYLAND_DISPLAY", ld_wl_socket_name(wl), 1);
+    if (!getenv("XDG_RUNTIME_DIR")) setenv("XDG_RUNTIME_DIR", "/run/user/0", 1);
+    fprintf(stderr, "[lite-desktop] Wayland on %s\n", ld_wl_socket_name(wl));
+
+    /* ---- 初始化 shell 背景（状态栏 / dock / 卡片）---- */
     ld_shell_t shell;
     ld_shell_init(&shell, (int)w, (int)h);
 
-    /* 帧率统计 */
-    int64_t t0 = now_ms();
-    int frames = 0, fps = 0;
-    int64_t fps_tick = t0;
+    int fps = 0, frames = 0;
+    time_t fps_tick = time(NULL);
 
-    while (!g_stop) {
-        if (max_seconds > 0 && (now_ms() - t0) / 1000 >= max_seconds)
-            break;
+    while (g_running) {
+        /* 每帧非阻塞派发 Wayland 客户端请求 */
+        ld_wl_dispatch(wl, 0);
 
-        /* 等待消费者发布可渲染目标（带超时，便于处理输入与退出） */
-        int ready = poll_buffer_ready(ctx, 100);
-        if (ready == -1) {
-            /* consumer 丢失：库已回退到 fallback，循环等待重连 */
-            fprintf(stderr, "[lite-desktop] consumer lost, waiting for reconnect...\n");
-            continue;
-        }
-        if (ready != 1)
-            continue;
+        /* 等待 WD consumer 发布可写 buffer（短超时，保证客户端事件及时处理） */
+        int ready = poll_buffer_ready(ctx, 16);
+        if (ready != 1) continue;
 
-        /* ---- 处理输入事件（非阻塞，尽量排空）---- */
+        /* ---- 排空输入事件：优先转发给 Wayland 窗口，未命中则驱动 shell ---- */
         struct InputEvent ev;
         int r;
         while ((r = poll_input_event(ctx, &ev, 0)) == 1) {
             if (ev.type == INPUT_TYPE_TOUCH) {
-                ld_shell_touch(&shell, ev.touch.action, ev.touch.x, ev.touch.y,
-                               (int)w, (int)h);
+                int consumed = ld_wl_touch(wl, ev.touch.action, ev.touch.x, ev.touch.y);
+                if (!consumed)
+                    ld_shell_touch(&shell, ev.touch.action, ev.touch.x, ev.touch.y, (int)w, (int)h);
             }
-            /* 其他事件（按键/指针/刷新率）后续扩展 */
+            /* 按键/指针/刷新率等留作后续扩展 */
         }
 
-        /* ---- 拿到消费者选中、可写的 dmabuf ---- */
+        /* ---- 取可写 dmabuf 并 mmap ---- */
         int idx = get_selected_idx(ctx);
         int fd = get_dmabuf_fd_at(ctx, idx);
         struct buf_info info;
-        if (fd < 0 || get_dmabuf_info_at(ctx, idx, &info) < 0)
-            continue;
+        if (fd < 0 || get_dmabuf_info_at(ctx, idx, &info) < 0) continue;
 
         size_t size = (size_t) info.stride * info.height;
         void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, info.offset);
-        if (p == MAP_FAILED)
-            continue;
+        if (p == MAP_FAILED) continue;
 
-        /* ---- 软件合成到 dmabuf ---- */
         ld_fb_t fb = {
             .pixels = (uint8_t *) p,
             .width  = info.width,
@@ -117,21 +109,26 @@ int main(int argc, char **argv)
         };
 
         frames++;
-        if (now_ms() - fps_tick >= 1000) {
-            fps = frames;
-            frames = 0;
-            fps_tick = now_ms();
-        }
+        time_t now = time(NULL);
+        if (now - fps_tick >= 1) { fps = frames; frames = 0; fps_tick = now; }
+
+        /* 1) shell 背景 */
         ld_shell_draw(&shell, &fb, fps, frames);
+        /* 2) Wayland 客户端窗口叠在背景上 */
+        ld_wl_composite(wl, &fb);
 
         munmap(p, size);
 
-        /* ---- 提交帧：无 GPU fence，直接触发刷新 ---- */
+        /* 3) 通知客户端渲染下一帧 */
+        ld_wl_send_frames(wl);
+
+        /* ---- 提交帧 ---- */
         set_render_fence(ctx, -1);
         trigger_refresh(ctx);
     }
 
-    fprintf(stderr, "[lite-desktop] exiting, disconnecting\n");
+    fprintf(stderr, "[lite-desktop] exiting\n");
+    ld_wl_destroy(wl);
     disconnect(ctx);
     return 0;
 }
