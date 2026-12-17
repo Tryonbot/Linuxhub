@@ -52,7 +52,7 @@ jobs:
           cc -O2 -std=c11 -D_GNU_SOURCE -Iinclude -Iprotocol \
              tests/wayland_test.c src/ld_wayland.c src/ld_gfx.c \
              protocol/wayland-protocol.c protocol/xdg-shell-protocol.c \
-             -o /tmp/wayland_test -lwayland-client -lwayland-server
+             -o /tmp/wayland_test -lwayland-client -lwayland-server -lm
           timeout 30 /tmp/wayland_test | tee /tmp/wl_result.txt
           grep -q "RESULT: PASS" /tmp/wl_result.txt || { echo "Wayland 端到端测试失败"; exit 1; }
 

@@ -17,7 +17,7 @@ SRC = \
     vendor/producer/display_producer.c \
     vendor/common/socket_utils.c
 
-LDLIBS = -lpthread -lwayland-server
+LDLIBS = -lpthread -lwayland-server -lm
 
 .PHONY: all clean
 

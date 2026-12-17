@@ -21,7 +21,7 @@ WL_LIB_DIR="vendor/wayland/lib"
 # -rpath-link 让链接器能解析 libwayland-server 对 libffi.so.8 的传递依赖；
 # rpath 指向容器内标准库位置；若部署到其他目录可用 LD_LIBRARY_PATH 覆盖。
 LDFLAGS="-L$WL_LIB_DIR -Wl,-rpath-link,$WL_LIB_DIR -Wl,-rpath,/usr/lib/aarch64-linux-gnu -Wl,-rpath,/opt/lite-desktop/lib"
-LDLIBS="-lwayland-server -pthread"
+LDLIBS="-lwayland-server -pthread -lm"
 OUT=bin/lite-desktop
 mkdir -p bin
 
