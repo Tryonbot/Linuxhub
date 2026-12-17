@@ -1,0 +1,69 @@
+name: build KDE branch (debug-signed)
+
+# 从源码编译 KDE 分支的 release APK。
+# 注意：源码仓库不含系统镜像/离线应用大资产（上游 gitignore），
+# 因此本 workflow 产出的是"编译链验证包"，不含可运行的 KDE/GNOME 系统盘。
+# 签名使用每次运行临时生成的 keystore，不可覆盖安装上游正式包。
+
+on:
+  push:
+    branches: [kde]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Generate temporary signing key
+        run: |
+          set -e
+          mkdir -p "$HOME/.lotusai/signing"
+          KEYSTORE="$HOME/.lotusai/signing/kde-temp.jks"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -alias kde -keyalg RSA -keysize 2048 -validity 3650 \
+            -storepass kdebuild123 -keypass kdebuild123 \
+            -dname "CN=LinuxHub-KDE-CI, OU=Build, O=CI, L=NA, ST=NA, C=CN" >/dev/null 2>&1
+          cat > "$HOME/.lotusai/signing/keystore.properties" <<EOF
+          storeFile=$KEYSTORE
+          storePassword=kdebuild123
+          keyAlias=kde
+          keyPassword=kdebuild123
+          EOF
+          echo "临时签名已生成（仅本次 workflow 有效）"
+
+      - name: Build release APK
+        run: sh gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          set -e
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          test -n "$APK" || { echo "未找到 APK"; exit 1; }
+          cp "$APK" app/build/outputs/apk/release/LinuxHub-KDE.apk
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinuxHub-KDE
+          path: app/build/outputs/apk/release/LinuxHub-KDE.apk
+          if-no-files-found: error

@@ -3069,11 +3069,11 @@ val reader = Thread {
          * 它们由 linuxhub-apps 仓库的 .lhapp 包在「更多应用」里按需安装，
          * 所以镜像保持瘦版，APK 体积不随应用增减而变。
          */
-        private const val SYSTEM_IMAGE_ASSET = "offline/rootfs-gnome-arm64.bin"
+        private const val SYSTEM_IMAGE_ASSET = "offline/rootfs-kde-arm64.bin"
         private const val SYSTEM_IMAGE_SIZE = 1544142248L
         private const val SYSTEM_IMAGE_SHA256 =
             "97f33d31956ec66851016a09e0f70a586bfa02b3044e899ff0c95ef83e5b5758"
-        private const val GNOME_MARKER_PREFIX = "ubuntu-24.04-gnome-46-"
+        private const val GNOME_MARKER_PREFIX = "ubuntu-24.04-kde-plasma-"
         private const val GNOME_MARKER_VERSION = "${GNOME_MARKER_PREFIX}r3"
         private const val YARU_THEME_ICON_PACKAGE_FILE =
             "yaru-theme-icon_24.04.2-0ubuntu1_all.deb"

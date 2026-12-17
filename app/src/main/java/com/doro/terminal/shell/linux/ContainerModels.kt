@@ -101,8 +101,8 @@ enum class InstallComponent(
     PYTHON("Python", "基础组件", packages = listOf("python3", "python3-pip", "python3-venv")),
     CHINESE("中文语言环境", "基础组件", defaultSelected = true, packages = listOf("locales", "language-pack-zh-hans", "language-pack-gnome-zh-hans", "fonts-noto-cjk")),
 
-    DESKTOP("GNOME 图形桌面", "桌面环境", defaultSelected = true),
-    GNOME("GNOME 46 原生桌面", "内置组件", packages = listOf("gnome-shell", "mutter", "libmutter-14-0", "gnome-session", "gnome-settings-daemon", "gnome-control-center")),
+    DESKTOP("KDE Plasma 图形桌面", "桌面环境", defaultSelected = true),
+    KDE("KDE Plasma 桌面", "内置组件", packages = listOf("plasmaplf", "kwin", "kwin-wayland")),
     X11("X11", "内置组件", packages = listOf("dbus-x11", "x11-xserver-utils", "xterm")),
     PULSEAUDIO("PulseAudio", "内置组件", packages = listOf("pulseaudio")),
     FILE_MANAGER("文件管理器", "内置组件", packages = listOf("nautilus", "gnome-text-editor")),
