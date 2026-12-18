@@ -999,10 +999,12 @@ class LinuxContainerManager(private val context: Context) {
         val ffiLib = File(libDir, "libffi.so.8")
 
         // marker 记录注入版本；升级 APK 带来新 compositor 时改这个版本号即可重新注入。
+        // wayland-2: 修复全新安装下 setExecutable 在 Husk shim 里未落到 guest 可见
+        // 执行位、导致会话脚本 `test -x` 失败退出 127 的问题；bump 版本号强制重装。
         val marker = File(paths.rootfsDir, ".doro-lite-desktop-installed")
-        val version = "wayland-1\n"
+        val version = "wayland-2\n"
         if (marker.isFile && marker.readText().trim() == version.trim() &&
-            bin.isFile && waylandLib.isFile && ffiLib.isFile) return
+            bin.isFile && bin.canExecute() && waylandLib.isFile && ffiLib.isFile) return
 
         copyAsset("lite-desktop/bin/lite-desktop", bin)
         copyAsset("lite-desktop/lib/libwayland-server.so.0", waylandLib)
@@ -1012,6 +1014,22 @@ class LinuxContainerManager(private val context: Context) {
         bin.setReadable(true, false); bin.setExecutable(true, false)
         waylandLib.setReadable(true, false)
         ffiLib.setReadable(true, false)
+        // 关键修复：host 侧 Java setExecutable 在 Husk shim 下可能不反映到 guest
+        // 可见的权限位，test -x 因此判失败。改由容器内 root 显式 chmod 0755，
+        // 并把诊断写进 /tmp/doro-lite-desktop.log，下次再失败可直接看到现场。
+        runAsRoot(
+            "chmod 0755 /opt/lite-desktop/bin/lite-desktop; " +
+                "chmod 0644 /opt/lite-desktop/lib/libwayland-server.so.0 " +
+                "/opt/lite-desktop/lib/libffi.so.8; " +
+                "{ echo \"== lite-desktop install \$(date -u +%FT%TZ)\"; " +
+                "ls -l /opt/lite-desktop/bin /opt/lite-desktop/lib; " +
+                "ldd /opt/lite-desktop/bin/lite-desktop 2>&1; " +
+                "test -x /opt/lite-desktop/bin/lite-desktop && echo executable=yes || echo executable=no; " +
+                "} >/tmp/doro-lite-desktop.log 2>&1 || true",
+            "lite-desktop-chmod",
+            timeoutMs = 15_000L,
+            idleTimeoutMs = 5_000L,
+        )
         marker.writeText(version)
     }
 

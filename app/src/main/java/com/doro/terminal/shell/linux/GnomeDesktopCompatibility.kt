@@ -179,7 +179,11 @@ internal object GnomeDesktopCompatibility {
                     "export TMPDIR=${quote(agentTmpDir)}; mkdir -p \"${'$'}TMPDIR\"; " +
                     "export HUSK_WD_SOCKET=${com.doro.terminal.shell.wd.WdBridge.GUEST_SOCKET}; " +
                     "export LD_LIBRARY_PATH=/opt/lite-desktop/lib:/usr/lib/aarch64-linux-gnu:/usr/lib; " +
-                    "test -x $liteBin || { echo 'lite-desktop 未安装' >&2; exit 127; }; " +
+                    "test -x $liteBin || { " +
+                    "{ echo 'lite-desktop 未安装或不可执行'; " +
+                    "ls -l $liteBin 2>&1; ldd $liteBin 2>&1; " +
+                    "cat /tmp/doro-lite-desktop.log 2>&1; " +
+                    "} >/tmp/doro-gnome-shell.log 2>&1; exit 127; }; " +
                     "exec $liteBin \"\$HUSK_WD_SOCKET\"",
             )
             .replace("XDG_SESSION_TYPE=x11", "XDG_SESSION_TYPE=wayland")
