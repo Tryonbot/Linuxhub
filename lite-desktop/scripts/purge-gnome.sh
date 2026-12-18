@@ -95,7 +95,7 @@ for p in "${PACKAGES[@]}"; do
   done
 done
 
-# 6) 清理页面空白目录（rmdir 只删空目录，安全）。
-find "$ROOT/usr/share" "$ROOT/usr/lib" "$ROOT/usr/libexec" -depth -type d -empty -delete 2>/dev/null || true
+# 6) 不做全局 find -empty -delete —— 该操作在符号链接/union 文件系统上可能
+#    误伤动态链接器等关键文件。留空目录无害，宁可保留也不冒险。
 
 echo "GNOME 卸载完成：删除 $removed 个文件"
