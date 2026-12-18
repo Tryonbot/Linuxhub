@@ -73,9 +73,11 @@ jobs:
           test ! -e /tmp/rfs/usr/bin/gnome-shell && echo "gnome-shell 已移除"
           test ! -e /tmp/rfs/usr/bin/mutter && echo "mutter 已移除"
           echo "=== 关键依赖仍在（lite-desktop 依赖）==="
-          test -e /tmp/rfs/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 || \
-            test -e /tmp/rfs/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
-          test -e /tmp/rfs/usr/lib/aarch64-linux-gnu/libwayland-server.so.0 || echo "(wayland 用我们自带的)"
+          # 用 find 查实际位置（发行版间路径可能是真实文件或符号链接）。
+          find /tmp/rfs -name 'ld-linux-aarch64.so.1' 2>/dev/null | head -1 | grep -q . || \
+            { echo "动态链接器丢失"; exit 1; }
+          test -d /tmp/rfs/usr/lib/aarch64-linux-gnu && echo "系统库目录完好"
+          test -e /tmp/rfs/bin/sh && echo "shell 完好"
           echo "系统关键文件完好"
           df -h .
 
