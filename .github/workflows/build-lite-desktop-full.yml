@@ -103,7 +103,9 @@ jobs:
           print("校验常量已回写")
           PY
           grep -n 'SYSTEM_IMAGE_SIZE\|SYSTEM_IMAGE_SHA256' app/src/main/java/com/doro/terminal/shell/linux/LinuxContainerManager.kt | tail -3
-          rm -rf /tmp/rfs /tmp/rootfs-orig.tar.gz /tmp/base.apk
+          # /tmp/rfs 由 sudo tar 创建（root 属主），普通用户删不掉；清理失败无害。
+          sudo rm -rf /tmp/rfs 2>/dev/null || true
+          rm -f /tmp/rootfs-orig.tar.gz /tmp/base.apk 2>/dev/null || true
           df -h .
 
       - name: Generate temporary signing key
