@@ -73,10 +73,10 @@ jobs:
           test ! -e /tmp/rfs/usr/bin/gnome-shell && echo "gnome-shell 已移除"
           test ! -e /tmp/rfs/usr/bin/mutter && echo "mutter 已移除"
           echo "=== 关键依赖仍在（lite-desktop 依赖）==="
-          # 用 find 查实际位置（发行版间路径可能是真实文件或符号链接）。
-          find /tmp/rfs -name 'ld-linux-aarch64.so.1' 2>/dev/null | head -1 | grep -q . || \
+          # 用 test -f/-e 直接判定（注意 pipefail 下 find|head 会因 SIGPIPE 误报）。
+          test -f /tmp/rfs/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 || \
             { echo "动态链接器丢失"; exit 1; }
-          test -d /tmp/rfs/usr/lib/aarch64-linux-gnu && echo "系统库目录完好"
+          test -f /tmp/rfs/usr/lib/aarch64-linux-gnu/libc.so.6 && echo "libc 完好"
           test -e /tmp/rfs/bin/sh && echo "shell 完好"
           echo "系统关键文件完好"
           df -h .
