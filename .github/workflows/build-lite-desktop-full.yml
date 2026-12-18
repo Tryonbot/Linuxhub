@@ -76,6 +76,18 @@ jobs:
           # 本地已全量验证 ld-linux/libc/libwayland 均不删，故此处不做脆弱的路径断言。
           echo "=== 系统完整性抽查 ==="
           echo "GNOME 文件数（应为0）: $(find /tmp/rfs/usr/lib/gnome-shell /tmp/rfs/usr/share/gnome-shell -type f 2>/dev/null | wc -l)"
+          # 根治「退出码 127」：全新安装下运行时 setExecutable 在 Husk shim 里
+          # 不落到 guest 可见的执行位，husk 用户 test -x 失败。这里在打包阶段
+          # 直接把主程序和库放进 rootfs，权限固化进 tar，解压后天然可执行。
+          sudo mkdir -p /tmp/rfs/opt/lite-desktop/bin /tmp/rfs/opt/lite-desktop/lib
+          sudo cp app/src/main/assets/lite-desktop/bin/lite-desktop /tmp/rfs/opt/lite-desktop/bin/lite-desktop
+          sudo cp app/src/main/assets/lite-desktop/lib/libwayland-server.so.0 /tmp/rfs/opt/lite-desktop/lib/libwayland-server.so.0
+          sudo cp app/src/main/assets/lite-desktop/lib/libffi.so.8 /tmp/rfs/opt/lite-desktop/lib/libffi.so.8
+          sudo chmod 0755 /tmp/rfs/opt/lite-desktop/bin/lite-desktop
+          sudo chmod 0644 /tmp/rfs/opt/lite-desktop/lib/libwayland-server.so.0 /tmp/rfs/opt/lite-desktop/lib/libffi.so.8
+          echo "=== 固化进 rootfs 的 lite-desktop ==="
+          sudo ls -l /tmp/rfs/opt/lite-desktop/bin /tmp/rfs/opt/lite-desktop/lib
+          sudo test -x /tmp/rfs/opt/lite-desktop/bin/lite-desktop && echo "主程序执行位 OK"
           df -h .
 
       - name: Repack rootfs and patch checksum constants

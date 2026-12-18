@@ -998,11 +998,20 @@ class LinuxContainerManager(private val context: Context) {
         val waylandLib = File(libDir, "libwayland-server.so.0")
         val ffiLib = File(libDir, "libffi.so.8")
 
-        // marker 记录注入版本；升级 APK 带来新 compositor 时改这个版本号即可重新注入。
-        // wayland-2: 修复全新安装下 setExecutable 在 Husk shim 里未落到 guest 可见
-        // 执行位、导致会话脚本 `test -x` 失败退出 127 的问题；bump 版本号强制重装。
+        // full 包的 rootfs 已在打包阶段把主程序和库以正确权限固化进 /opt/lite-desktop，
+        // 解压后天然可执行。此时绝不能用 0600 的 asset 覆盖它（那正是 127 的根因）。
+        // 只要镜像自带的主程序可执行 且 两个库齐全，就直接采纳镜像版本。
+        if (bin.isFile && bin.canExecute() && waylandLib.isFile && ffiLib.isFile) {
+            val marker = File(paths.rootfsDir, ".doro-lite-desktop-installed")
+            if (!marker.isFile || marker.readText().trim() != "wayland-3\n") {
+                marker.writeText("wayland-3\n")
+            }
+            return
+        }
+
+        // 兜底：镜像未自带（如旧的桌面版 APK）时，仍从 assets 注入并在容器内 chmod。
         val marker = File(paths.rootfsDir, ".doro-lite-desktop-installed")
-        val version = "wayland-2\n"
+        val version = "wayland-3\n"
         if (marker.isFile && marker.readText().trim() == version.trim() &&
             bin.isFile && bin.canExecute() && waylandLib.isFile && ffiLib.isFile) return
 
