@@ -90,6 +90,12 @@ void ld_wl_send_frames(ld_wl_t *wl);
 /* 把屏幕坐标触摸转发给命中窗口。action: 0=DOWN 1=UP 2=MOVE。 */
 bool ld_wl_touch(ld_wl_t *wl, int action, float x, float y);
 
+/* 把"鼠标指针"事件转发给命中窗口（LinuxHub 的 WD 链把手指滑动转成指针）。
+ * action: <0=移动/悬停, 0=左键按下, 1=左键抬起；x/y 为屏幕绝对像素坐标。
+ * 会维护 pointer focus，正确发 enter/leave，GTK 应用才会响应点击。
+ * 返回 true 表示被某个 Wayland 窗口消费。 */
+bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y);
+
 /* 是否有已映射客户端窗口 */
 bool ld_wl_has_windows(ld_wl_t *wl);
 

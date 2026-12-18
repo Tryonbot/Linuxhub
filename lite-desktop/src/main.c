@@ -85,6 +85,9 @@ int main(int argc, char **argv)
     int fps = 0, frames = 0;
     time_t fps_tick = time(NULL);
 
+    /* 最近一次指针绝对坐标（POINTER_BUTTON 事件不带坐标，需复用） */
+    float ptr_x = 0.0f, ptr_y = 0.0f;
+
     /* connect_to_deamon() 完成后 ctx 仍处于 fallback：屏幕尺寸已在握，但 consumer
      * fd / dmabuf 尚未取得。上游 mutter 后端会驱动一个重连循环反复调用
      * try_exit_fallback()，拿到 consumer 后 poll_buffer_ready() 才会返回 1。
@@ -115,16 +118,40 @@ int main(int argc, char **argv)
         int ready = poll_buffer_ready(ctx, 16);
         if (ready != 1) continue;
 
-        /* ---- 排空输入事件：优先转发给 Wayland 窗口，未命中则驱动 shell ---- */
+        /* ---- 排空输入事件 ----
+         * LinuxHub 的 WD 链把手指滑动转成"鼠标指针"事件发给容器：
+         *   POINTER_MOTION 携带绝对 x/y，POINTER_BUTTON 只有按键码不含坐标。
+         * 因此维护一个最近指针坐标 ptr_x/ptr_y，供 button 事件复用。
+         * 事件优先转发给命中的 Wayland 窗口，未被消费才驱动 shell
+         * （卡片拖动 / dock 点击）。 */
         struct InputEvent ev;
         int r;
         while ((r = poll_input_event(ctx, &ev, 0)) == 1) {
-            if (ev.type == INPUT_TYPE_TOUCH) {
+            if (ev.type == INPUT_TYPE_POINTER_MOTION) {
+                ptr_x = ev.pointer_motion.x;
+                ptr_y = ev.pointer_motion.y;
+                int consumed = ld_wl_pointer(wl, -1, ptr_x, ptr_y); /* -1 = 移动 */
+                if (!consumed)
+                    ld_shell_touch(&shell, 2 /* MOVE */, ptr_x, ptr_y, (int)w, (int)h);
+            } else if (ev.type == INPUT_TYPE_POINTER_BUTTON) {
+                /* Android 发 Linux input code：BTN_LEFT=0x110 */
+                if (ev.pointer_button.button == 0x110) {
+                    int act = ev.pointer_button.pressed ? 0 /* DOWN */ : 1 /* UP */;
+                    int consumed = ld_wl_pointer(wl, act, ptr_x, ptr_y);
+                    if (!consumed)
+                        ld_shell_touch(&shell, act, ptr_x, ptr_y, (int)w, (int)h);
+                } else {
+                    /* 右键/中键等只转发给窗口，不驱动 shell */
+                    int act = ev.pointer_button.pressed ? 0 : 1;
+                    ld_wl_pointer(wl, act, ptr_x, ptr_y);
+                }
+            } else if (ev.type == INPUT_TYPE_TOUCH) {
+                /* 兼容原生 touch 事件（有些客户端会直接发） */
                 int consumed = ld_wl_touch(wl, ev.touch.action, ev.touch.x, ev.touch.y);
                 if (!consumed)
                     ld_shell_touch(&shell, ev.touch.action, ev.touch.x, ev.touch.y, (int)w, (int)h);
             }
-            /* 按键/指针/刷新率等留作后续扩展 */
+            /* AXIS(滚动)/KEY/REFRESH 留作后续扩展 */
         }
         /* 回收已退出的应用子进程，避免僵尸 */
         ld_apps_reap();

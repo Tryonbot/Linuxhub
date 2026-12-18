@@ -687,6 +687,47 @@ static ld_wl_surface_t *hit_test(ld_wl_t *wl, float x, float y)
     return hit;
 }
 
+bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
+{
+    if (!wl || !wl->pointer_res) return false;
+    ld_wl_surface_t *s = hit_test(wl, x, y);
+
+    /* 焦点切换：GTK 只有在 pointer enter 之后才认为指针落在自己 surface 上，
+     * 否则后续 motion/button 会被忽略。命中变化时必须 leave 旧的、enter 新的。 */
+    if (s != wl->pointer_focus) {
+        if (wl->pointer_focus)
+            wl_pointer_send_leave(wl->pointer_res, next_serial(wl),
+                                  wl->pointer_focus->resource);
+        if (s) {
+            wl_fixed_t ex = wl_fixed_from_double((double)(x - s->x));
+            wl_fixed_t ey = wl_fixed_from_double((double)(y - s->y));
+            wl_pointer_send_enter(wl->pointer_res, next_serial(wl), s->resource, ex, ey);
+        }
+        wl->pointer_focus = s;
+        wl_pointer_send_frame(wl->pointer_res);
+    }
+
+    if (!s) return false; /* 桌面空白处：交给 shell */
+
+    wl_fixed_t lx = wl_fixed_from_double((double)(x - s->x));
+    wl_fixed_t ly = wl_fixed_from_double((double)(y - s->y));
+
+    if (action < 0) {
+        /* 移动/悬停 */
+        wl_pointer_send_motion(wl->pointer_res, 0, lx, ly);
+    } else {
+        /* 按键：Android 的 button 事件不带坐标，先把位置同步到当前点，
+         * GTK 会用最后一次 motion 的坐标作为点击落点。 */
+        wl_pointer_send_motion(wl->pointer_res, 0, lx, ly);
+        wl_pointer_send_button(wl->pointer_res, next_serial(wl), 0, 0x110,
+            action == 0 ? WL_POINTER_BUTTON_STATE_PRESSED
+                        : WL_POINTER_BUTTON_STATE_RELEASED);
+    }
+    wl_pointer_send_frame(wl->pointer_res);
+    wl_display_flush_clients(wl->display);
+    return true;
+}
+
 bool ld_wl_touch(ld_wl_t *wl, int action, float x, float y)
 {
     if (!wl) return false;
