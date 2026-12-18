@@ -27,7 +27,9 @@ PACKAGES=(
   gdm3
   xdg-desktop-portal-gnome
   gnome-keyring pinentry-gnome3
-  gnome-terminal gnome-terminal-data gnome-text-editor
+  # lite-desktop 需要真实应用：终端 + 文本编辑器是 GTK/VTE 应用，
+  # 原生支持 Wayland 后端，不属于"桌面环境外壳"，予以保留。
+  # gnome-terminal gnome-terminal-data gnome-text-editor  <-- 不再 purge
   gnome-bluetooth-sendto network-manager-gnome
   gnome-backgrounds gnome-themes-extra gnome-themes-extra-data
   yaru-theme-gnome-shell

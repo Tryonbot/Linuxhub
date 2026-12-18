@@ -1,5 +1,6 @@
 /* ld_shell.c - 极简移动桌面 shell 实现。 */
 #include "ld_shell.h"
+#include "ld_apps.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -26,6 +27,10 @@ void ld_shell_init(ld_shell_t *sh, int fb_w, int fb_h)
     memset(sh, 0, sizeof(*sh));
     sh->focus_idx = -1;
     sh->dragging = -1;
+    sh->dock_click_index = -1;
+    sh->apps = NULL;
+    sh->on_launch = NULL;
+    sh->launch_userdata = NULL;
 
     /* 依据屏幕宽度自适应布局：窄屏单列，宽屏两列 */
     int margin = fb_w * 4 / 100;
@@ -48,6 +53,14 @@ void ld_shell_init(ld_shell_t *sh, int fb_w, int fb_h)
                 card_w, card_h, (ld_color_t){0x7a,0x4f,0xa8,0xff},
                 "ABOUT", "BUILT ON DISPLAY PRODUCER");
     }
+}
+
+void ld_shell_set_apps(ld_shell_t *sh, const struct ld_apps_t *apps,
+                       void (*on_launch)(int index, void *userdata), void *userdata)
+{
+    sh->apps = apps;
+    sh->on_launch = on_launch;
+    sh->launch_userdata = userdata;
 }
 
 static bool in_rect(float x, float y, int rx, int ry, int rw, int rh)
@@ -82,15 +95,15 @@ bool ld_shell_touch(ld_shell_t *sh, int action, float x, float y, int fb_w, int 
                 return true;
             }
         }
-        /* 点击 dock 图标：切换窗口可见性（示例行为） */
-        int icon_y = fb_h > DOCK_H + 20 ? fb_h - DOCK_H + 10 : 0;
-        if (icon_y && y >= icon_y && y < fb_h) {
-            int slots = sh->count < 4 ? sh->count : 4;
+        /* 点击 dock 图标：启动对应应用 */
+        if (sh->apps && sh->apps->count > 0 && y >= fb_h - DOCK_H && y < fb_h) {
+            int slots = sh->apps->count;
             int iw = fb_w / (slots + 1);
             for (int s = 0; s < slots; s++) {
-                int ix = iw * (s + 1) - iw / 2;
-                if (in_rect(x, y, ix - 20, icon_y, 40, 40)) {
-                    sh->wins[s].visible = !sh->wins[s].visible;
+                int cx = iw * (s + 1);
+                if (in_rect(x, y, cx - iw/2, fb_h - DOCK_H, iw, DOCK_H)) {
+                    sh->dock_click_index = s;
+                    if (sh->on_launch) sh->on_launch(s, sh->launch_userdata);
                     return true;
                 }
             }
@@ -128,13 +141,19 @@ static void draw_dock(ld_shell_t *sh, ld_fb_t *fb)
     int dy = fb->height - DOCK_H;
     ld_fill_rect_alpha(fb, 0, dy, fb->width, DOCK_H, (ld_color_t){0x0a,0x0d,0x14,0xff}, 220);
     ld_hline(fb, 0, dy, fb->width, (ld_color_t){0x2a,0x33,0x44,0xff});
-    int slots = sh->count < 4 ? sh->count : 4;
+    if (!sh->apps || sh->apps->count <= 0) return;
+    int slots = sh->apps->count;
     int iw = fb->width / (slots + 1);
     for (int s = 0; s < slots; s++) {
         int cx = iw * (s + 1);
         int cy = dy + DOCK_H / 2;
-        ld_color_t col = sh->wins[s].visible ? sh->wins[s].accent : LD_DIM;
-        ld_fill_roundrect(fb, cx - 20, cy - 20, 40, 40, 10, col);
+        ld_color_t col = ld_apps_is_running(s) ? LD_ACCENT : LD_DIM;
+        /* 圆角图标底板 */
+        ld_fill_roundrect(fb, cx - 26, cy - 22, 52, 44, 10, col);
+        /* 应用短标签（居中，scale=1 小字） */
+        const char *label = sh->apps->apps[s].label;
+        int tw = ld_text_width(label, 1);
+        ld_draw_text(fb, cx - tw/2, cy - 4, label, (ld_color_t){0x0a,0x0d,0x14,0xff}, 1);
     }
 }
 

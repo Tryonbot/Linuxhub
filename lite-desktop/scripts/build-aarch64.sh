@@ -13,7 +13,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SRC=(src/main.c src/ld_gfx.c src/ld_shell.c src/ld_wayland.c
+SRC=(src/main.c src/ld_gfx.c src/ld_shell.c src/ld_apps.c src/ld_wayland.c
      protocol/wayland-protocol.c protocol/xdg-shell-protocol.c
      vendor/producer/display_producer.c vendor/common/socket_utils.c)
 INC="-Iinclude -Ivendor/producer -Ivendor/common -Iprotocol"

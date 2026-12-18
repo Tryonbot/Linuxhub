@@ -20,12 +20,21 @@
 
 #include "ld_gfx.h"
 #include "ld_shell.h"
+#include "ld_apps.h"
 #include "ld_wayland.h"
 #include "display_producer.h"
 #include "protocol.h"
 
 static volatile int g_running = 1;
 static void on_sigint(int s) { (void)s; g_running = 0; }
+
+/* dock 应用启动回调：由 ld_shell 在 dock 点击时调用 */
+static ld_apps_t g_apps;
+static void on_app_launch(int index, void *userdata)
+{
+    (void)userdata;
+    ld_apps_launch(&g_apps, index);
+}
 
 int main(int argc, char **argv)
 {
@@ -67,6 +76,11 @@ int main(int argc, char **argv)
     /* ---- 初始化 shell 背景（状态栏 / dock / 卡片）---- */
     ld_shell_t shell;
     ld_shell_init(&shell, (int)w, (int)h);
+
+    /* ---- dock 应用启动器：加载应用列表并接到 shell ---- */
+    int app_count = ld_apps_load(&g_apps);
+    ld_shell_set_apps(&shell, &g_apps, on_app_launch, NULL);
+    fprintf(stderr, "[lite-desktop] %d dock app(s) loaded\n", app_count);
 
     int fps = 0, frames = 0;
     time_t fps_tick = time(NULL);
@@ -112,6 +126,8 @@ int main(int argc, char **argv)
             }
             /* 按键/指针/刷新率等留作后续扩展 */
         }
+        /* 回收已退出的应用子进程，避免僵尸 */
+        ld_apps_reap();
 
         /* ---- 取可写 dmabuf 并 mmap ---- */
         int idx = get_selected_idx(ctx);

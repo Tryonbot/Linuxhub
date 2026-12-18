@@ -19,15 +19,25 @@ typedef struct {
     bool focused;
 } ld_window_t;
 
+struct ld_apps_t; /* 前向声明，避免头文件循环依赖 */
+
 typedef struct {
     ld_window_t wins[LD_MAX_WINDOWS];
     int count;
     int focus_idx;      /* -1 表示无焦点 */
     int dragging;       /* 正在拖动的窗口索引，-1 无 */
     int drag_offx, drag_offy;
+
+    /* dock 应用启动器：由 main 注入，dock 图标显示应用标签，点击触发回调 */
+    const struct ld_apps_t *apps;
+    void (*on_launch)(int index, void *userdata);
+    void *launch_userdata;
+    int dock_click_index; /* 最近一次 dock 点击的应用索引，-1 表示无 */
 } ld_shell_t;
 
 void ld_shell_init(ld_shell_t *sh, int fb_w, int fb_h);
+void ld_shell_set_apps(ld_shell_t *sh, const struct ld_apps_t *apps,
+                       void (*on_launch)(int index, void *userdata), void *userdata);
 void ld_shell_draw(ld_shell_t *sh, ld_fb_t *fb, int fps, int frames);
 
 /* 触摸事件：type 用 protocol.h 的 INPUT_ACTION_*；坐标是屏幕像素。
