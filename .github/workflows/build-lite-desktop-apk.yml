@@ -48,14 +48,9 @@ jobs:
 
       - name: Accept Android SDK licenses
         run: |
+          # 与 KDE 分支一致：只接受 license，SDK platform/NDK 交给 AGP 按需自动下载。
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-
-      - name: Install required SDK platform and NDK
-        run: |
-          set -e
-          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          $SDK "platforms;android-37" "build-tools;34.0.0" "ndk;29.0.14206865" > /dev/null 2>&1 || {
-            echo "SDK/NDK 安装失败"; exit 1; }
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
       - name: Generate temporary signing key
         run: |
