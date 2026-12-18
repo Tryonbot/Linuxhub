@@ -46,22 +46,65 @@ jobs:
             "https://github.com/xishanp/Linuxhub/releases/download/myth-hades/LinuxHub-Myth-Hades.apk"
           ls -lh /tmp/base.apk
 
-      - name: Extract rootfs from official APK into assets
+      - name: Extract rootfs from official APK
         run: |
           set -e
-          mkdir -p app/src/main/assets/offline
-          OUT=app/src/main/assets/offline/rootfs-gnome-arm64.bin
-          # 流式提取，避免临时落盘两份 1.5GB 文件。
-          unzip -p /tmp/base.apk assets/offline/rootfs-gnome-arm64.bin > "$OUT"
-          ls -lh "$OUT"
-          echo "=== 校验 SHA256 ==="
-          ACTUAL=$(sha256sum "$OUT" | awk '{print $1}')
+          mkdir -p /tmp/rfs
+          # 流式提取官方 rootfs，先校验原始镜像完整。
+          unzip -p /tmp/base.apk assets/offline/rootfs-gnome-arm64.bin > /tmp/rootfs-orig.tar.gz
+          ACTUAL=$(sha256sum /tmp/rootfs-orig.tar.gz | awk '{print $1}')
           EXPECT="97f33d31956ec66851016a09e0f70a586bfa02b3044e899ff0c95ef83e5b5758"
-          echo "actual=$ACTUAL"
-          echo "expect=$EXPECT"
-          test "$ACTUAL" = "$EXPECT" || { echo "rootfs SHA256 不匹配"; exit 1; }
-          echo "rootfs 校验通过"
-          rm -f /tmp/base.apk
+          echo "官方 rootfs SHA256: $ACTUAL"
+          test "$ACTUAL" = "$EXPECT" || { echo "官方 rootfs 校验失败"; exit 1; }
+          ls -lh /tmp/rootfs-orig.tar.gz
+          df -h .
+
+      - name: Unpack rootfs and purge GNOME
+        run: |
+          set -e
+          # 解压到目录（保留权限/符号链接）。
+          sudo tar xzf /tmp/rootfs-orig.tar.gz -C /tmp/rfs
+          echo "=== 卸载前 GNOME 二进制 ==="
+          ls -l /tmp/rfs/usr/bin/gnome-shell /tmp/rfs/usr/bin/mutter 2>/dev/null || true
+          # 物理删除 GNOME 桌面栈（脚本内置共享文件保护）。
+          chmod +x lite-desktop/scripts/purge-gnome.sh
+          sudo bash lite-desktop/scripts/purge-gnome.sh /tmp/rfs
+          echo "=== 卸载后 GNOME 二进制（应不存在）==="
+          test ! -e /tmp/rfs/usr/bin/gnome-shell && echo "gnome-shell 已移除"
+          test ! -e /tmp/rfs/usr/bin/mutter && echo "mutter 已移除"
+          echo "=== 关键依赖仍在（lite-desktop 依赖）==="
+          test -e /tmp/rfs/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 || \
+            test -e /tmp/rfs/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+          test -e /tmp/rfs/usr/lib/aarch64-linux-gnu/libwayland-server.so.0 || echo "(wayland 用我们自带的)"
+          echo "系统关键文件完好"
+          df -h .
+
+      - name: Repack rootfs and patch checksum constants
+        run: |
+          set -e
+          OUT=app/src/main/assets/offline/rootfs-gnome-arm64.bin
+          mkdir -p app/src/main/assets/offline
+          # 重新打包（root 属主，确保容器内权限一致）。
+          sudo tar czf "$PWD/$OUT" -C /tmp/rfs .
+          sudo chown "$(id -u):$(id -g)" "$OUT"
+          NEWSIZE=$(stat -c%s "$OUT")
+          NEWSHA=$(sha256sum "$OUT" | awk '{print $1}')
+          echo "新 rootfs: size=$NEWSIZE sha=$NEWSHA"
+          ls -lh "$OUT"
+          # 回写 Kotlin 校验常量（用 python 精确替换，避免跨行 sed 出错）。
+          python3 - "$NEWSIZE" "$NEWSHA" <<'PY'
+          import sys, re, pathlib
+          size, sha = sys.argv[1], sys.argv[2]
+          p = pathlib.Path("app/src/main/java/com/doro/terminal/shell/linux/LinuxContainerManager.kt")
+          s = p.read_text()
+          s2, n1 = re.subn(r'(SYSTEM_IMAGE_SIZE = )\d+(L)', rf'\g<1>{size}\g<2>', s, count=1)
+          s3, n2 = re.subn(r'(SYSTEM_IMAGE_SHA256\s*=\s*\n\s*")[0-9a-f]{64}(")', rf'\g<1>{sha}\g<2>', s2, count=1)
+          assert n1 == 1 and n2 == 1, f"常量回写失败 size={n1} sha={n2}"
+          p.write_text(s3)
+          print("校验常量已回写")
+          PY
+          grep -n 'SYSTEM_IMAGE_SIZE\|SYSTEM_IMAGE_SHA256' app/src/main/java/com/doro/terminal/shell/linux/LinuxContainerManager.kt | tail -3
+          rm -rf /tmp/rfs /tmp/rootfs-orig.tar.gz /tmp/base.apk
           df -h .
 
       - name: Generate temporary signing key
