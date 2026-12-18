@@ -294,9 +294,30 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     wl->focused = s; /* 新窗口自动获得焦点 */
 }
 
+/* wl_region:GTK/Qt 一定会用 opaque_region 与 input_region。之前这里是空函数，
+ * 没有真正创建 resource，客户端随后发 add/destroy 时服务端报
+ * "invalid object N" 并断连（Error 22）。这里给出合法的空实现：
+ * 区域形状我们不做精确裁剪，但资源必须存在且请求必须可 dispatch。 */
+static void region_add(struct wl_client *c, struct wl_resource *r,
+                       int32_t x, int32_t y, int32_t w, int32_t h)
+{ (void)c;(void)r;(void)x;(void)y;(void)w;(void)h; }
+static void region_subtract(struct wl_client *c, struct wl_resource *r,
+                            int32_t x, int32_t y, int32_t w, int32_t h)
+{ (void)c;(void)r;(void)x;(void)y;(void)w;(void)h; }
+static void region_destroy(struct wl_client *c, struct wl_resource *r)
+{ (void)c; wl_resource_destroy(r); }
+static const struct wl_region_interface region_impl = {
+    .destroy = region_destroy,
+    .add = region_add,
+    .subtract = region_subtract,
+};
+
 static void compositor_create_region(struct wl_client *client, struct wl_resource *r, uint32_t id)
 {
-    (void)client;(void)r;(void)id;
+    (void)r;
+    struct wl_resource *rr = wl_resource_create(client, &wl_region_interface, 1, id);
+    if (!rr) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(rr, &region_impl, NULL, NULL);
 }
 
 static const struct wl_compositor_interface compositor_impl = {
@@ -378,7 +399,13 @@ static void xdg_surface_configure(ld_wl_surface_t *s)
     ld_wl_t *wl = s->owner;
     int w = s->win_w > 0 ? s->win_w : wl->width * 55 / 100;
     int h = s->win_h > 0 ? s->win_h : wl->height * 45 / 100;
-    xdg_toplevel_send_configure(s->xdg_toplevel_res, w, h, NULL);
+    /* states 必须是初始化过的 wl_array，不能传 NULL：libwayland 对 array 类型
+     * 不做 NULL 容忍，传 NULL 会 "error marshalling arguments for configure
+     * (signature iia): null value passed for arg 2"，GTK/Qt 客户端随即断连。
+     * 裸 C 测试客户端不检查这个字段所以之前没暴露。 */
+    struct wl_array states;
+    wl_array_init(&states);
+    xdg_toplevel_send_configure(s->xdg_toplevel_res, w, h, &states);
     uint32_t serial = next_serial(wl);
     xdg_surface_send_configure(s->xdg_surface_res, serial);
     s->pending_configure_serial = serial;
@@ -442,25 +469,44 @@ static const struct xdg_wm_base_interface xdg_wm_base_impl = {
 /* ================================================================
  * wl_seat
  * ================================================================ */
+/* seat 子设备必须有合法的 implementation。传 NULL 会让 libwayland 在客户端
+ * 发请求（如 set_cursor / release）时无法 dispatch，直接报错并断连：
+ *   "Error 22 (Invalid argument) dispatching to Wayland display"
+ * GTK 等大型 toolkit 一定会发这些请求，所以这里提供 no-op 实现。 */
+static void dev_noop(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
+static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
+                               uint32_t serial, struct wl_resource *surf,
+                               int32_t x, int32_t y)
+{ (void)c;(void)r;(void)serial;(void)surf;(void)x;(void)y; }
+static const struct wl_pointer_interface pointer_impl = {
+    .release = dev_noop, .set_cursor = pointer_set_cursor,
+};
+static const struct wl_keyboard_interface keyboard_impl = {
+    .release = dev_noop,
+};
+static const struct wl_touch_interface touch_impl = {
+    .release = dev_noop,
+};
+
 static void seat_get_pointer(struct wl_client *client,struct wl_resource *r,uint32_t id)
 {
     struct wl_resource *pr = wl_resource_create(client,&wl_pointer_interface,5,id);
     if(!pr){wl_client_post_no_memory(client);return;}
-    wl_resource_set_implementation(pr,NULL,NULL,NULL);
+    wl_resource_set_implementation(pr,&pointer_impl,wl_resource_get_user_data(r),NULL);
     ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->pointer_res=pr;
 }
 static void seat_get_keyboard(struct wl_client *client,struct wl_resource *r,uint32_t id)
 {
     struct wl_resource *kr = wl_resource_create(client,&wl_keyboard_interface,5,id);
     if(!kr){wl_client_post_no_memory(client);return;}
-    wl_resource_set_implementation(kr,NULL,NULL,NULL);
+    wl_resource_set_implementation(kr,&keyboard_impl,wl_resource_get_user_data(r),NULL);
     ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->keyboard_res=kr;
 }
 static void seat_get_touch(struct wl_client *client,struct wl_resource *r,uint32_t id)
 {
     struct wl_resource *tr = wl_resource_create(client,&wl_touch_interface,5,id);
     if(!tr){wl_client_post_no_memory(client);return;}
-    wl_resource_set_implementation(tr,NULL,NULL,NULL);
+    wl_resource_set_implementation(tr,&touch_impl,wl_resource_get_user_data(r),NULL);
     ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->touch_res=tr;
 }
 static void seat_release(struct wl_client *c,struct wl_resource *r){(void)c;wl_resource_destroy(r);}
