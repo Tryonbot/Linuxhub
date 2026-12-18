@@ -71,9 +71,31 @@ int main(int argc, char **argv)
     int fps = 0, frames = 0;
     time_t fps_tick = time(NULL);
 
+    /* connect_to_deamon() 完成后 ctx 仍处于 fallback：屏幕尺寸已在握，但 consumer
+     * fd / dmabuf 尚未取得。上游 mutter 后端会驱动一个重连循环反复调用
+     * try_exit_fallback()，拿到 consumer 后 poll_buffer_ready() 才会返回 1。
+     * 缺了这一步的话 poll_buffer_ready() 第一行 `if (ctx->fallback) return 0`
+     * 会让主循环永远 continue —— 进程活着、不报错、但一帧不画（全黑）。 */
+    int fb_retry_logged = 0;
     while (g_running) {
         /* 每帧非阻塞派发 Wayland 客户端请求 */
         ld_wl_dispatch(wl, 0);
+
+        /* fallback 中：反复尝试接管 consumer（成功即退出 fallback）。
+         * 注意用非阻塞方式，失败时短暂 sleep 避免忙等。 */
+        if (is_fallback(ctx)) {
+            int rc = try_exit_fallback(ctx);
+            if (rc == 0) {
+                fprintf(stderr, "[lite-desktop] consumer attached, left fallback\n");
+            } else {
+                if (!fb_retry_logged) {
+                    fprintf(stderr, "[lite-desktop] waiting for WD consumer (fallback)\n");
+                    fb_retry_logged = 1;
+                }
+                usleep(20000); // 20ms
+                continue;
+            }
+        }
 
         /* 等待 WD consumer 发布可写 buffer（短超时，保证客户端事件及时处理） */
         int ready = poll_buffer_ready(ctx, 16);

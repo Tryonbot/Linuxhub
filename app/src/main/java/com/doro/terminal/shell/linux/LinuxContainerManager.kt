@@ -1003,15 +1003,15 @@ class LinuxContainerManager(private val context: Context) {
         // 只要镜像自带的主程序可执行 且 两个库齐全，就直接采纳镜像版本。
         if (bin.isFile && bin.canExecute() && waylandLib.isFile && ffiLib.isFile) {
             val marker = File(paths.rootfsDir, ".doro-lite-desktop-installed")
-            if (!marker.isFile || marker.readText().trim() != "wayland-3\n") {
-                marker.writeText("wayland-3\n")
+            if (!marker.isFile || marker.readText().trim() != "wayland-4\n") {
+                marker.writeText("wayland-4\n")
             }
             return
         }
 
         // 兜底：镜像未自带（如旧的桌面版 APK）时，仍从 assets 注入并在容器内 chmod。
         val marker = File(paths.rootfsDir, ".doro-lite-desktop-installed")
-        val version = "wayland-3\n"
+        val version = "wayland-4\n"
         if (marker.isFile && marker.readText().trim() == version.trim() &&
             bin.isFile && bin.canExecute() && waylandLib.isFile && ffiLib.isFile) return
 
