@@ -71,6 +71,14 @@ object LinuxHubDesktopSession {
             val gpuAcceleration = PreferenceManager.getDefaultSharedPreferences(context)
                 .getBoolean("gpuAcceleration", true)
             manager.ensureDesktopRuntimeAssets(gpuAcceleration)
+            // 桌面在线修复：进桌面前静默检查极小清单，有更新就只下载几十 KB 的
+            // lite-desktop 二进制并原子替换，从此修桌面 bug 不用再下 1.65GB 整包。
+            // 无网络/已是最新都会在几秒内返回，绝不阻塞桌面启动。
+            runCatching {
+                val patch = com.doro.terminal.shell.linux.DesktopPatchManager
+                    .checkAndApplyBlocking(context)
+                if (patch.updated) Log.i(TAG, "桌面补丁已应用: ${patch.message}")
+            }.onFailure { Log.w(TAG, "桌面补丁检查失败（忽略）: ${it.message}") }
             /* 键盘通道：绑定是系统状态，跟 APK 数据无关，重装就会丢。
              * 每次进桌面都幂等补一次，比只靠初始化更可靠。 */
             runCatching { com.doro.terminal.shell.wd.KeyInterceptor.launch(context) }

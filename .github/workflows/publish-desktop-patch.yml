@@ -1,0 +1,117 @@
+name: publish desktop patch (hotfix, no full APK)
+
+# 桌面在线修复器（DesktopPatchManager）的补丁发布通道。
+#
+# 只交叉编译自研 lite-desktop 二进制（约 70KB），生成 patch-manifest.json，
+# 发布到独立 tag `lite-desktop-patch`。App 进入桌面前会检查这个 manifest，
+# 有更高版本就只下载这几十 KB 并原子替换，用户无需再下载 1.65GB 整包。
+#
+# 修复桌面 bug 时只跑这个 workflow（workflow_dispatch，填 version/note），
+# 几分钟出补丁；只有修复器自身或 rootfs 需要改动时才跑 full 构建。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '补丁版本号（整数，必须大于当前内置版本；每次修复 +1）'
+        required: true
+        type: number
+        default: 6
+      note:
+        description: '更新说明（会显示在 App 的修复提示里）'
+        required: false
+        type: string
+        default: '桌面组件修复'
+  push:
+    branches: [lite-desktop]
+    paths:
+      - 'lite-desktop/src/**'
+      - 'lite-desktop/vendor/**'
+      - 'lite-desktop/protocol/**'
+      - 'lite-desktop/scripts/build-aarch64.sh'
+      - '.github/workflows/publish-desktop-patch.yml'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libwayland-dev
+
+      - name: 回归自检（离屏渲染 + 触摸 + Wayland 端到端）
+        working-directory: lite-desktop
+        run: |
+          cc -O2 -std=c11 -Wall -Iinclude -Iprotocol \
+             src/ld_gfx.c src/ld_shell.c tests/render_test.c -o /tmp/render_test
+          /tmp/render_test | tee /tmp/render_result.txt
+          grep -q "moved=YES" /tmp/render_result.txt || { echo "触摸拖动断言失败"; exit 1; }
+          cc -O2 -std=c11 -D_GNU_SOURCE -Iinclude -Iprotocol \
+             tests/wayland_test.c src/ld_wayland.c src/ld_gfx.c \
+             protocol/wayland-protocol.c protocol/xdg-shell-protocol.c \
+             -o /tmp/wayland_test -lwayland-client -lwayland-server -lm
+          timeout 30 /tmp/wayland_test | tee /tmp/wl_result.txt
+          grep -q "RESULT: PASS" /tmp/wl_result.txt || { echo "Wayland 端到端测试失败"; exit 1; }
+
+      - name: 交叉编译 ARM64 二进制
+        working-directory: lite-desktop
+        run: ./scripts/build-aarch64.sh
+
+      - name: 校验产物架构与依赖
+        working-directory: lite-desktop
+        run: |
+          file bin/lite-desktop
+          test -s bin/lite-desktop
+          INTERP=$(aarch64-linux-gnu-readelf -l bin/lite-desktop | grep -o '/lib/ld-linux-aarch64.so.1' | head -1)
+          test "$INTERP" = "/lib/ld-linux-aarch64.so.1" || { echo "解释器错误: $INTERP"; exit 1; }
+          aarch64-linux-gnu-readelf -d bin/lite-desktop | grep -q 'libwayland-server.so.0' || { echo "缺 Wayland 依赖"; exit 1; }
+          echo "产物校验通过：glibc ARM64 ELF + Wayland compositor"
+
+      - name: 生成补丁清单
+        id: manifest
+        env:
+          PATCH_VERSION: ${{ inputs.version || github.run_number }}
+          PATCH_NOTE: ${{ inputs.note || '桌面组件修复' }}
+        run: |
+          set -e
+          BIN=lite-desktop/bin/lite-desktop
+          VER="$PATCH_VERSION"
+          ASSET="lite-desktop-v${VER}"
+          SHA=$(sha256sum "$BIN" | awk '{print $1}')
+          SIZE=$(stat -c%s "$BIN")
+          cp "$BIN" "$ASSET"
+          python3 - "$VER" "$ASSET" "$SHA" "$SIZE" "$PATCH_NOTE" <<'PY'
+          import sys, json
+          ver, asset, sha, size, note = sys.argv[1:6]
+          m = {"version": int(ver), "asset": asset, "sha256": sha,
+               "size": int(size), "note": note}
+          with open("patch-manifest.json", "w") as f:
+              json.dump(m, f, ensure_ascii=False)
+          print("manifest:", json.dumps(m, ensure_ascii=False))
+          PY
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+
+      - name: 发布补丁到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG=lite-desktop-patch
+          VER="${{ inputs.version || github.run_number }}"
+          ASSET="lite-desktop-v${VER}"
+          NOTE="${{ inputs.note || '桌面组件修复' }}"
+          # 独立 tag，不干扰整包 Release；保留历史二进制 asset 便于回滚。
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "桌面在线修复补丁" \
+              --notes "DesktopPatchManager 增量补丁通道。App 进入桌面前自动检查更新。" || true
+          fi
+          # manifest 每次同名，先删再传；二进制带版本号不冲突。
+          gh release upload "$TAG" patch-manifest.json --clobber
+          gh release upload "$TAG" "$ASSET" --clobber
+          gh release edit "$TAG" --notes "最新补丁 v${VER}：${NOTE}"
+          echo "=== 补丁地址 ==="
+          echo "https://github.com/Tryonbot/Linuxhub/releases/download/$TAG/patch-manifest.json"

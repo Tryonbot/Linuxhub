@@ -76,6 +76,19 @@ internal fun LinuxHubAboutPage(
 ) {
     val context = LocalContext.current
     var supportDialogOpen by remember { mutableStateOf(false) }
+    var patchStatus by remember { mutableStateOf("点击检查桌面更新") }
+    var patchChecking by remember { mutableStateOf(false) }
+    val checkDesktopPatch: () -> Unit = {
+        if (!patchChecking) {
+            patchChecking = true
+            patchStatus = "正在检查…"
+            com.doro.terminal.shell.linux.DesktopPatchManager.checkAndApply(context) { result ->
+                patchChecking = false
+                patchStatus = result.message
+                Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     val packageInfo = remember(context) {
         context.packageManager.getPackageInfo(context.packageName, 0)
     }
@@ -168,6 +181,20 @@ internal fun LinuxHubAboutPage(
                         label = "反馈",
                         value = FeedbackEmail,
                         onClick = { sendFeedback(context) },
+                    )
+                }
+            }
+            item {
+                AboutGroup {
+                    AboutRow(
+                        label = "桌面组件修复",
+                        value = patchStatus,
+                        onClick = checkDesktopPatch,
+                    )
+                    AboutDivider()
+                    AboutRow(
+                        label = "修复说明",
+                        value = "免下整包 · 增量更新",
                     )
                 }
             }
