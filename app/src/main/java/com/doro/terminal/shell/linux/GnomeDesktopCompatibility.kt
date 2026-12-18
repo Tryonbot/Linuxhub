@@ -157,20 +157,35 @@ internal object GnomeDesktopCompatibility {
             "echo \"input_map=\$([ -f /etc/husk/input-map.txt ] && echo ok || echo missing)\"; " +
             "} >>/tmp/doro-desktop-freeze.log 2>&1; }; doro_freeze_desktop; "
 
+    /**
+     * lite-desktop 分支：不再启动 gnome-shell，改启我们自研的极简 compositor。
+     *
+     * lite-desktop 自己就是 Wayland compositor + WD 呈现链客户端，直接读
+     * HUSK_WD_SOCKET 上屏；它也会在 XDG_RUNTIME_DIR 下创建 wayland-0，
+     * 原生 Wayland 客户端连上来即可开窗。二进制与运行库由
+     * LinuxContainerManager.ensureGnomeSessionAssets() 注入到 /opt/lite-desktop/。
+     *
+     * 仍然保留对 X11 启动点的存在性断言：native 会话脚本的结构没变，
+     * 只是启动的程序被替换；一旦上游改了脚本结构，这里立刻失败而不是静默跑错桌面。
+     */
     private fun waylandDirect(script: String, agentTmpDir: String): String {
         val target = "exec /usr/bin/gnome-shell --x11 --replace --mode=$SHELL_MODE"
-        check(script.contains(target)) { "WD 会话脚本里找不到 X11 启动点，拒绝启动" }
+        check(script.contains(target)) { "会话脚本里找不到 X11 启动点，拒绝启动" }
+        val liteBin = "/opt/lite-desktop/bin/lite-desktop"
         return script
             .replace(
                 target,
-                DESKTOP_FREEZE + "unset DISPLAY; " +
+                "unset DISPLAY; " +
                     "export TMPDIR=${quote(agentTmpDir)}; mkdir -p \"${'$'}TMPDIR\"; " +
                     "export HUSK_WD_SOCKET=${com.doro.terminal.shell.wd.WdBridge.GUEST_SOCKET}; " +
-                    "X11F=; [ -f /etc/husk/disable-xwayland ] && X11F=--no-x11; " +
-                    "exec /usr/bin/gnome-shell --wayland \$X11F --mode=$SHELL_MODE",
+                    "export LD_LIBRARY_PATH=/opt/lite-desktop/lib:/usr/lib/aarch64-linux-gnu:/usr/lib; " +
+                    "test -x $liteBin || { echo 'lite-desktop 未安装' >&2; exit 127; }; " +
+                    "exec $liteBin \"\$HUSK_WD_SOCKET\"",
             )
             .replace("XDG_SESSION_TYPE=x11", "XDG_SESSION_TYPE=wayland")
             .replace("GDK_BACKEND=x11 CLUTTER_BACKEND=x11", "GDK_BACKEND=wayland CLUTTER_BACKEND=wayland")
+            // lite-desktop 用 wayland-0 socket，别让上游的 unset 把它清掉
+            .replace("unset WAYLAND_DISPLAY SESSION_MANAGER", "unset SESSION_MANAGER; export WAYLAND_DISPLAY=wayland-0")
     }
 
     private fun legacySessionScript(

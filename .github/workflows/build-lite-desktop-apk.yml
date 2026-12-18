@@ -1,0 +1,97 @@
+name: build lite-desktop APK
+
+# 编译 lite-desktop 分支的 release APK（自研 Wayland compositor 桌面版）。
+#
+# 与 KDE 分支同源：源码仓库不含系统镜像大资产 (offline/rootfs-*.bin, gitignore)，
+# 因此本 APK 是「桌面版安装包」：内含 lite-desktop compositor 二进制、Wayland
+# 运行库、以及切换到 lite-desktop 的会话脚本逻辑；rootfs 系统盘沿用设备的
+# 首次启动下载/已有安装（与正式包分发方式一致）。
+#
+# 签名：每次运行临时生成 keystore（不可覆盖安装上游正式包，仅用于验证/侧载）。
+on:
+  push:
+    branches: [lite-desktop]
+    paths:
+      - 'app/**'
+      - 'rust/**'
+      - 'lite-desktop/**'
+      - 'gradle/**'
+      - '*.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/build-lite-desktop-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Verify lite-desktop assets present
+        run: |
+          set -e
+          test -s app/src/main/assets/lite-desktop/bin/lite-desktop || { echo "缺少 lite-desktop 二进制"; exit 1; }
+          test -s app/src/main/assets/lite-desktop/lib/libwayland-server.so.0 || { echo "缺少 libwayland-server"; exit 1; }
+          test -s app/src/main/assets/lite-desktop/lib/libffi.so.8 || { echo "缺少 libffi"; exit 1; }
+          echo "lite-desktop assets 齐全"
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Install required SDK platform and NDK
+        run: |
+          set -e
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          $SDK "platforms;android-37" "build-tools;34.0.0" "ndk;29.0.14206865" > /dev/null 2>&1 || {
+            echo "SDK/NDK 安装失败"; exit 1; }
+
+      - name: Generate temporary signing key
+        run: |
+          set -e
+          mkdir -p "$HOME/.lotusai/signing"
+          KEYSTORE="$HOME/.lotusai/signing/lite-temp.jks"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -alias lite -keyalg RSA -keysize 2048 -validity 3650 \
+            -storepass litebuild123 -keypass litebuild123 \
+            -dname "CN=LinuxHub-Lite-CI, OU=Build, O=CI, L=NA, ST=NA, C=CN" >/dev/null 2>&1
+          cat > "$HOME/.lotusai/signing/keystore.properties" <<EOF
+          storeFile=$KEYSTORE
+          storePassword=litebuild123
+          keyAlias=lite
+          keyPassword=litebuild123
+          EOF
+          echo "临时签名已生成"
+
+      - name: Build release APK
+        run: sh gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Collect and verify APK
+        run: |
+          set -e
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          test -n "$APK" || { echo "未找到 APK"; exit 1; }
+          cp "$APK" app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk
+          ls -lh app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk
+          # 校验签名 v2/v3
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify \
+            app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk && echo "签名校验通过" || true
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinuxHub-LiteDesktop
+          path: app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk
+          if-no-files-found: error

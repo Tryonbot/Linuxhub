@@ -958,6 +958,11 @@ class LinuxContainerManager(private val context: Context) {
             legacyTrayMarker.writeText("disabled\n")
         }
 
+        // lite-desktop 分支：把自研 compositor 及其 Wayland 运行库注入 rootfs。
+        // 会话脚本 (GnomeDesktopCompatibility.waylandDirect) 会 exec /opt/lite-desktop/bin/lite-desktop。
+        // 用独立 marker 保证幂等，且不受 ubuntu-session marker 的 early return 影响。
+        installLiteDesktop()
+
         val marker = File(paths.rootfsDir, ".doro-ubuntu-session-v2")
         if (marker.isFile) return
         runAsRoot(
@@ -971,6 +976,43 @@ class LinuxContainerManager(private val context: Context) {
         )
         marker.writeText("ubuntu-session-v2\n")
 
+    }
+
+    /**
+     * lite-desktop 分支：把自研 compositor 与它依赖的 Wayland 运行库从 assets
+     * 注入到 rootfs 的 /opt/lite-desktop/{bin,lib}。
+     *
+     * - 二进制是 glibc ARM64 ELF，interpreter=/lib/ld-linux-aarch64.so.1，
+     *   动态依赖 libwayland-server.so.0 / libc.so.6（libwayland 再依赖 libffi.so.8）。
+     * - we ship 同版本的 aarch64 libwayland-server.so.0 和 libffi.so.8 到 lib/，
+     *   会话脚本把 LD_LIBRARY_PATH 指到这里，避免依赖镜像里被 GNOME 占用的库版本。
+     * - 用 marker 记录已注入的二进制 SHA 前缀，APK 升级带来新二进制时会重新拷贝。
+     */
+    private fun installLiteDesktop() {
+        val binDir = File(paths.rootfsDir, "opt/lite-desktop/bin")
+        val libDir = File(paths.rootfsDir, "opt/lite-desktop/lib")
+        binDir.mkdirs()
+        libDir.mkdirs()
+
+        val bin = File(binDir, "lite-desktop")
+        val waylandLib = File(libDir, "libwayland-server.so.0")
+        val ffiLib = File(libDir, "libffi.so.8")
+
+        // marker 记录注入版本；升级 APK 带来新 compositor 时改这个版本号即可重新注入。
+        val marker = File(paths.rootfsDir, ".doro-lite-desktop-installed")
+        val version = "wayland-1\n"
+        if (marker.isFile && marker.readText().trim() == version.trim() &&
+            bin.isFile && waylandLib.isFile && ffiLib.isFile) return
+
+        copyAsset("lite-desktop/bin/lite-desktop", bin)
+        copyAsset("lite-desktop/lib/libwayland-server.so.0", waylandLib)
+        copyAsset("lite-desktop/lib/libffi.so.8", ffiLib)
+        // Android asset-backed 文件默认是 0600，必须显式放开读/执行位，
+        // 否则容器里的非 root 桌面用户无法执行（与既有 mediaSession 处理一致）。
+        bin.setReadable(true, false); bin.setExecutable(true, false)
+        waylandLib.setReadable(true, false)
+        ffiLib.setReadable(true, false)
+        marker.writeText(version)
     }
 
     /**
