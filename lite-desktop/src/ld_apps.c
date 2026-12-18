@@ -1,4 +1,7 @@
 /* ld_apps.c - dock 应用启动器实现。见 ld_apps.h。 */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "ld_apps.h"
 
 #include <stdio.h>

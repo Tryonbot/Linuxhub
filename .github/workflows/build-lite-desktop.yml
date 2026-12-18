@@ -42,7 +42,7 @@ jobs:
         working-directory: lite-desktop
         run: |
           cc -O2 -std=c11 -Wall -Iinclude -Iprotocol \
-             src/ld_gfx.c src/ld_shell.c tests/render_test.c -o /tmp/render_test
+             src/ld_gfx.c src/ld_shell.c src/ld_apps.c tests/render_test.c -o /tmp/render_test
           /tmp/render_test | tee /tmp/render_result.txt
           grep -q "moved=YES" /tmp/render_result.txt || { echo "触摸拖动断言失败"; exit 1; }
 
