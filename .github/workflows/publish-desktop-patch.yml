@@ -14,8 +14,8 @@ on:
       version:
         description: '补丁版本号（整数，必须大于当前内置版本；每次修复 +1）'
         required: true
-        type: number
-        default: 6
+        type: string
+        default: '6'
       note:
         description: '更新说明（会显示在 App 的修复提示里）'
         required: false
