@@ -1,0 +1,119 @@
+name: build lite-desktop FULL APK (with rootfs)
+
+# 完整可运行包：内含官方 1.54GB rootfs 系统盘 + lite-desktop compositor。
+# rootfs 来源：从官方 release LinuxHub-Myth-Hades.apk 中原样提取，SHA256 与
+# LinuxContainerManager.SYSTEM_IMAGE_SHA256 精确匹配，真机初始化可直接识别。
+# 产物直接发布到 GitHub Release（APK ~1.7GB，超过 Actions artifact 2GB 汇总上限，
+# 因此不走 artifact）。
+#
+# 手动触发（workflow_dispatch），避免每次改代码重复下载 1.96GB。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Free disk space
+        run: |
+          # 腾出空间给 1.96GB 官方 APK + 1.54GB rootfs + 编译产物。
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk/25* 2>/dev/null || true
+          df -h .
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Download official base APK (rootfs source)
+        run: |
+          set -e
+          curl -fL --retry 3 --retry-delay 5 \
+            -o /tmp/base.apk \
+            "https://github.com/xishanp/Linuxhub/releases/download/myth-hades/LinuxHub-Myth-Hades.apk"
+          ls -lh /tmp/base.apk
+
+      - name: Extract rootfs from official APK into assets
+        run: |
+          set -e
+          mkdir -p app/src/main/assets/offline
+          OUT=app/src/main/assets/offline/rootfs-gnome-arm64.bin
+          # 流式提取，避免临时落盘两份 1.5GB 文件。
+          unzip -p /tmp/base.apk assets/offline/rootfs-gnome-arm64.bin > "$OUT"
+          ls -lh "$OUT"
+          echo "=== 校验 SHA256 ==="
+          ACTUAL=$(sha256sum "$OUT" | awk '{print $1}')
+          EXPECT="97f33d31956ec66851016a09e0f70a586bfa02b3044e899ff0c95ef83e5b5758"
+          echo "actual=$ACTUAL"
+          echo "expect=$EXPECT"
+          test "$ACTUAL" = "$EXPECT" || { echo "rootfs SHA256 不匹配"; exit 1; }
+          echo "rootfs 校验通过"
+          rm -f /tmp/base.apk
+          df -h .
+
+      - name: Generate temporary signing key
+        run: |
+          set -e
+          mkdir -p "$HOME/.lotusai/signing"
+          KEYSTORE="$HOME/.lotusai/signing/lite-full-temp.jks"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -alias lite -keyalg RSA -keysize 2048 -validity 3650 \
+            -storepass litebuild123 -keypass litebuild123 \
+            -dname "CN=LinuxHub-Lite-CI, OU=Build, O=CI, L=NA, ST=NA, C=CN" >/dev/null 2>&1
+          cat > "$HOME/.lotusai/signing/keystore.properties" <<EOF
+          storeFile=$KEYSTORE
+          storePassword=litebuild123
+          keyAlias=lite
+          keyPassword=litebuild123
+          EOF
+          echo "临时签名已生成"
+
+      - name: Build release APK (full, with rootfs)
+        run: |
+          # 打包 1.5GB asset 需要更大堆。
+          sed -i 's/org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8/' gradle.properties
+          sh gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Collect, rename and verify APK
+        run: |
+          set -e
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          test -n "$APK" || { echo "未找到 APK"; exit 1; }
+          OUT=app/build/outputs/apk/release/LinuxHub-LiteDesktop-Full.apk
+          cp "$APK" "$OUT"
+          ls -lh "$OUT"
+          echo "=== 确认 rootfs 已打进 APK ==="
+          unzip -l "$OUT" | grep 'assets/offline/rootfs-gnome-arm64.bin' || { echo "APK 内缺 rootfs"; exit 1; }
+          echo "=== 确认 lite-desktop 已打进 APK ==="
+          unzip -l "$OUT" | grep 'assets/lite-desktop/bin/lite-desktop' || { echo "APK 内缺 lite-desktop"; exit 1; }
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/LinuxHub-LiteDesktop-Full.apk
+          TAG=lite-desktop-full
+          # 复用同一 tag：删旧 release 再建，保持下载链接稳定。
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          git tag -f "$TAG" >/dev/null 2>&1 || true
+          git push -f origin "$TAG" >/dev/null 2>&1 || true
+          gh release create "$TAG" "$APK" \
+            --title "LinuxHub LiteDesktop 完整版（内置 rootfs）" \
+            --notes "自研 lite-desktop Wayland compositor 桌面，内置官方 1.54GB rootfs 系统盘，真机初始化免下载系统镜像。临时签名，安装前需卸载上游正式版。"
+          echo "=== Release 地址 ==="
+          echo "https://github.com/Tryonbot/Linuxhub/releases/tag/$TAG"
