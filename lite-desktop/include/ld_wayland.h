@@ -32,7 +32,12 @@ typedef struct ld_wl_surface {
     void  *attached_meta;              /* attach 但尚未 commit 的 buffer meta */
     void  *buffer_meta;                /* 已 commit 的 buffer meta（借用指针） */
 
-    const void *pixels;                /* 当前显示像素（来自 buffer_meta） */
+    const void *pixels;                /* 当前显示像素（指向 self->frame 私有副本） */
+    /* 私有像素副本：commit 时从 wl_shm buffer 拷入。这样 surface 的显示与命中
+     * 完全不依赖客户端 wl_buffer 的生命周期——GTK/Qt 每帧销毁重建 buffer 时，
+     * 窗口仍能持续显示、持续可点击，不会闪也不会被桌面吞掉点击。 */
+    uint8_t *frame;                    /* 私有像素缓冲（stride*height 字节） */
+    size_t   frame_cap;                /* frame 已分配容量 */
     int    buf_w, buf_h;               /* buffer 像素尺寸 */
     int    stride;                     /* 每行字节数 */
     uint32_t format;                   /* WL_SHM_FORMAT_* */

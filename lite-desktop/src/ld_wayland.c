@@ -158,17 +158,12 @@ static void bufmeta_destroy_handler(struct wl_listener *listener, void *void_dat
     buf_meta_t *m = wl_container_of(listener, m, destroy_l);
     if (m->surface) {
         ld_wl_surface_t *s = m->surface;
-        /* 关键修复（整屏闪烁）：wl_buffer 被客户端销毁 != 窗口取消映射。
-         * GTK/Qt 每帧"销毁旧 buffer、重建新 buffer"是常规回收行为；旧代码在这里
-         * 调 surface_release_buffer() 把 mapped 置 false，窗口就在"销毁→重新
-         * commit"之间消失一帧，高频重复即表现为整屏闪烁。
-         * 现在只断开像素引用、保留 mapped 状态；新 buffer 会在随后的 commit
-         * 里补上。窗口真正取消映射只由 set_minimized / surface 销毁处理。 */
-        if (s->buffer_meta == m) {
-            s->buffer_meta = NULL;
-            s->pixels = NULL;
-            s->buf_w = s->buf_h = 0;
-        }
+        /* wl_buffer 被销毁只断开元数据反向引用，绝不碰 surface 的显示与命中状态。
+         * commit 时像素已拷进 s->frame 私有缓冲、尺寸存在 s->buf_w/buf_h，均不
+         * 依赖这块 buffer。GTK/VTE 每帧"销毁旧 buffer、重建新 buffer"时，窗口
+         * 依旧持续显示、持续可点击 —— 这正是"点不到终端/终端闪/键盘焦点切不过去"
+         * 三个连锁现象的根治点。窗口取消映射只由 set_minimized / surface 销毁处理。 */
+        if (s->buffer_meta == m) s->buffer_meta = NULL;
         if (s->attached_meta == m) s->attached_meta = NULL;
         m->surface = NULL;
     }
@@ -306,6 +301,7 @@ static void surface_resource_destroy(struct wl_resource *r)
     /* 让 buffer meta 不再指回本 surface */
     if (s->attached_meta) ((buf_meta_t *)s->attached_meta)->surface = NULL;
     if (s->buffer_meta)  ((buf_meta_t *)s->buffer_meta)->surface = NULL;
+    free(s->frame);
     free(s);
 }
 
@@ -362,12 +358,31 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r)
          * 说明它重新被合成器占用：清除已 release 标志，等本帧合成完再 release 一次。 */
         if (m->released) m->released = false;
         s->buffer_meta = m;
-        s->pixels = m->pixels;
         s->buf_w = m->width;
         s->buf_h = m->height;
         s->stride = m->stride;
         s->format = m->format;
-        s->mapped = (m->pixels != NULL);
+
+        /* 把像素拷进私有缓冲。这是"点击落点/终端闪/键盘焦点"三个连锁 bug 的根治点：
+         * 客户端（GTK/VTE）常在下一帧就销毁这块 buffer；若直接借用 m->pixels，
+         * destroy 后 pixels 悬空、buf_w 清零，窗口既不显示也命中不到 → 点击被桌面
+         * 吞掉、焦点切不过去。拷成私有副本后，窗口内容与命中盒在 commit 之后就
+         * 与 buffer 生命周期彻底解耦。 */
+        size_t need = (m->stride > 0 && m->height > 0 && m->pixels)
+                    ? (size_t)m->stride * (size_t)m->height : 0;
+        if (need > 0) {
+            if (s->frame_cap < need) {
+                uint8_t *nf = realloc(s->frame, need);
+                if (nf) { s->frame = nf; s->frame_cap = need; }
+            }
+            if (s->frame && s->frame_cap >= need) {
+                memcpy(s->frame, m->pixels, need);
+                s->pixels = s->frame;
+                s->mapped = true;
+            } else {
+                /* 分配失败：保守起见保留上一帧内容，不清空显示 */
+            }
+        }
         s->attached_meta = NULL;
     }
 }
