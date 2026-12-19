@@ -54,6 +54,10 @@ typedef struct ld_wl_surface {
     struct ld_wl_surface *next;
 } ld_wl_surface_t;
 
+/* 每客户端一套 seat 设备 resource 的结构定义在 .c 内部（含 wl_listener，
+ * 避免本头文件依赖 wayland-server）。ld_wl_t 里以 void* 持有链表头。 */
+struct ld_client_input;
+
 typedef struct ld_wl {
     struct wl_display *display;
     char   socket_name[64];
@@ -64,10 +68,13 @@ typedef struct ld_wl {
     ld_wl_surface_t *focused;
 
     struct wl_resource *seat_res;
+    void  *inputs;                     /* ld_client_input_t* 链表头（每客户端一套设备） */
+    /* 兼容旧代码读取：指向最近一次绑定；事件发送一律走 inputs */
     struct wl_resource *pointer_res;
     struct wl_resource *keyboard_res;
     struct wl_resource *touch_res;
     ld_wl_surface_t *pointer_focus;
+    struct wl_resource *kb_focus_surf; /* 上次 keyboard enter 面向的 surface */
     int  touch_id;
 } ld_wl_t;
 

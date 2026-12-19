@@ -39,6 +39,21 @@ typedef struct {
     int     fd;
 } shm_pool_t;
 
+/* 每个客户端各有一套 seat 设备 resource。多客户端下绝不能用全局单例发事件，
+ * 否则会把 client A 的 enter/key 发给 client B 的 surface → 事件丢弃/客户端被杀。 */
+typedef struct ld_client_input {
+    struct wl_client *client;
+    ld_wl_t *owner;
+    struct wl_resource *pointer_res;
+    struct wl_resource *keyboard_res;
+    struct wl_resource *touch_res;
+    struct wl_listener destroy_l;
+    struct ld_client_input *next;
+} ld_client_input_t;
+
+/* ld_wl_t.inputs 在头文件里是 void*，此处取强类型链表头 */
+#define WL_INPUTS(wl) ((ld_client_input_t *)((wl)->inputs))
+
 /* ---------- 前向 ---------- */
 static void xdg_surface_configure(ld_wl_surface_t *s);
 static void surface_release_buffer(ld_wl_surface_t *s);
@@ -49,6 +64,62 @@ static ld_wl_surface_t *surf(struct wl_resource *r)
     return r ? (ld_wl_surface_t *)wl_resource_get_user_data(r) : NULL;
 }
 static uint32_t next_serial(ld_wl_t *wl) { return ++wl->serial; }
+
+/* ---------- 按客户端管理 seat 设备 resource ----------
+ * 每个客户端的 pointer/keyboard/touch 是独立 resource；给某个 surface 发事件时，
+ * 必须取该 surface 所属客户端的 resource。全局单例会在多客户端下串台。 */
+static void client_input_destroy_handler(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    ld_client_input_t *ci = wl_container_of(listener, ci, destroy_l);
+    /* client 已销毁，其 resource 全部失效；从 owner 链表摘除并清理 */
+    ld_wl_t *wl = ci->owner;
+    if (wl) {
+        ld_client_input_t *head = WL_INPUTS(wl); ld_client_input_t **pp = &head;
+        while (*pp && *pp != ci) pp = &(*pp)->next;
+        if (*pp == ci) { *pp = ci->next; wl->inputs = head; }
+        /* 若焦点 surface 属于该 client，清掉悬空焦点 */
+        for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) {
+            if (s->resource && wl_resource_get_client(s->resource) == ci->client) {
+                if (wl->focused == s) wl->focused = NULL;
+                if (wl->pointer_focus == s) wl->pointer_focus = NULL;
+                if (wl->kb_focus_surf == s->resource) wl->kb_focus_surf = NULL;
+            }
+        }
+    }
+    ci->pointer_res = NULL;
+    ci->keyboard_res = NULL;
+    ci->touch_res = NULL;
+    ci->client = NULL;
+    wl_list_remove(&ci->destroy_l.link);
+    free(ci);
+}
+
+static ld_client_input_t *input_for_client(ld_wl_t *wl, struct wl_client *client)
+{
+    if (!wl || !client) return NULL;
+    for (ld_client_input_t *ci = WL_INPUTS(wl); ci; ci = ci->next)
+        if (ci->client == client) return ci;
+    ld_client_input_t *ci = calloc(1, sizeof(*ci));
+    if (!ci) return NULL;
+    ci->client = client;
+    ci->owner = wl;
+    wl_list_init(&ci->destroy_l.link);
+    ci->destroy_l.notify = client_input_destroy_handler;
+    wl_client_add_destroy_listener(client, &ci->destroy_l);
+    ci->next = WL_INPUTS(wl);
+    wl->inputs = ci;
+    return ci;
+}
+
+/* 取某个客户端的 input 条目（不创建），找不到返回 NULL */
+static ld_client_input_t *find_client_input(ld_wl_t *wl, struct wl_client *client)
+{
+    if (!wl || !client) return NULL;
+    for (ld_client_input_t *ci = WL_INPUTS(wl); ci; ci = ci->next)
+        if (ci->client == client) return ci;
+    return NULL;
+}
 
 /* 创建一个只读、可 mmap 的 fd，内容是 XKB keymap 文本。
  * wl_keyboard.keymap 要求 fd 的内容客户端能映射；memfd 最合适，
@@ -521,14 +592,24 @@ static void seat_get_pointer(struct wl_client *client,struct wl_resource *r,uint
     struct wl_resource *pr = wl_resource_create(client,&wl_pointer_interface,5,id);
     if(!pr){wl_client_post_no_memory(client);return;}
     wl_resource_set_implementation(pr,&pointer_impl,wl_resource_get_user_data(r),NULL);
-    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->pointer_res=pr;
+    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r);
+    if (wl) {
+        ld_client_input_t *ci = input_for_client(wl, client);
+        if (ci) ci->pointer_res = pr;
+        wl->pointer_res = pr; /* 兼容 */
+    }
 }
 static void seat_get_keyboard(struct wl_client *client,struct wl_resource *r,uint32_t id)
 {
     struct wl_resource *kr = wl_resource_create(client,&wl_keyboard_interface,5,id);
     if(!kr){wl_client_post_no_memory(client);return;}
     wl_resource_set_implementation(kr,&keyboard_impl,wl_resource_get_user_data(r),NULL);
-    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->keyboard_res=kr;
+    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r);
+    if (wl) {
+        ld_client_input_t *ci = input_for_client(wl, client);
+        if (ci) ci->keyboard_res = kr;
+        wl->keyboard_res = kr; /* 兼容 */
+    }
 
     /* 客户端拿到 keyboard 后必须立刻收到 keymap，否则 GTK/VTE 无法把
      * keycode 翻译成字符（终端表现为"按键没反应"）。 */
@@ -538,14 +619,19 @@ static void seat_get_keyboard(struct wl_client *client,struct wl_resource *r,uin
                                 kfd, (uint32_t)(sizeof(ld_keymap_xkb) - 1));
         close(kfd); /* libwayland 在 send 时 dup 一份 */
     }
-    wl_keyboard_send_modifiers(kr, next_serial(wl), 0, 0, 0, 0);
+    if (wl) wl_keyboard_send_modifiers(kr, next_serial(wl), 0, 0, 0, 0);
 }
 static void seat_get_touch(struct wl_client *client,struct wl_resource *r,uint32_t id)
 {
     struct wl_resource *tr = wl_resource_create(client,&wl_touch_interface,5,id);
     if(!tr){wl_client_post_no_memory(client);return;}
     wl_resource_set_implementation(tr,&touch_impl,wl_resource_get_user_data(r),NULL);
-    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->touch_res=tr;
+    ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r);
+    if (wl) {
+        ld_client_input_t *ci = input_for_client(wl, client);
+        if (ci) ci->touch_res = tr;
+        wl->touch_res = tr; /* 兼容 */
+    }
 }
 static void seat_release(struct wl_client *c,struct wl_resource *r){(void)c;wl_resource_destroy(r);}
 static const struct wl_seat_interface seat_impl = {
@@ -727,22 +813,40 @@ static ld_wl_surface_t *hit_test(ld_wl_t *wl, float x, float y)
 
 bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
 {
-    if (!wl || !wl->pointer_res) return false;
+    if (!wl) return false;
     ld_wl_surface_t *s = hit_test(wl, x, y);
+
+    /* 目标 surface 所属客户端的 pointer resource。多客户端下绝不能用全局单例，
+     * 否则 enter/motion/button 发到别的客户端 → 事件被丢或被杀。 */
+    struct wl_resource *pr = NULL;
+    ld_client_input_t *ci = NULL;
+    if (s) {
+        ci = find_client_input(wl, wl_resource_get_client(s->resource));
+        if (ci) pr = ci->pointer_res;
+    } else if (wl->pointer_focus) {
+        /* 离开窗口也要用旧焦点所属客户端的 resource 发 leave */
+        ci = find_client_input(wl, wl_resource_get_client(wl->pointer_focus->resource));
+        if (ci) pr = ci->pointer_res;
+    }
+    if (!pr) pr = wl->pointer_res; /* 兜底（单客户端兼容） */
+    if (!pr) return false;
 
     /* 焦点切换：GTK 只有在 pointer enter 之后才认为指针落在自己 surface 上，
      * 否则后续 motion/button 会被忽略。命中变化时必须 leave 旧的、enter 新的。 */
     if (s != wl->pointer_focus) {
-        if (wl->pointer_focus)
-            wl_pointer_send_leave(wl->pointer_res, next_serial(wl),
-                                  wl->pointer_focus->resource);
+        if (wl->pointer_focus) {
+            ld_client_input_t *oldci =
+                find_client_input(wl, wl_resource_get_client(wl->pointer_focus->resource));
+            struct wl_resource *oldpr = (oldci && oldci->pointer_res) ? oldci->pointer_res : pr;
+            wl_pointer_send_leave(oldpr, next_serial(wl), wl->pointer_focus->resource);
+        }
         if (s) {
             wl_fixed_t ex = wl_fixed_from_double((double)(x - s->x));
             wl_fixed_t ey = wl_fixed_from_double((double)(y - s->y));
-            wl_pointer_send_enter(wl->pointer_res, next_serial(wl), s->resource, ex, ey);
+            wl_pointer_send_enter(pr, next_serial(wl), s->resource, ex, ey);
         }
         wl->pointer_focus = s;
-        wl_pointer_send_frame(wl->pointer_res);
+        wl_pointer_send_frame(pr);
     }
 
     /* 按下窗口即设为键盘焦点（终端要点一下才能打字） */
@@ -755,16 +859,16 @@ bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
 
     if (action < 0) {
         /* 移动/悬停 */
-        wl_pointer_send_motion(wl->pointer_res, 0, lx, ly);
+        wl_pointer_send_motion(pr, 0, lx, ly);
     } else {
         /* 按键：Android 的 button 事件不带坐标，先把位置同步到当前点，
          * GTK 会用最后一次 motion 的坐标作为点击落点。 */
-        wl_pointer_send_motion(wl->pointer_res, 0, lx, ly);
-        wl_pointer_send_button(wl->pointer_res, next_serial(wl), 0, 0x110,
+        wl_pointer_send_motion(pr, 0, lx, ly);
+        wl_pointer_send_button(pr, next_serial(wl), 0, 0x110,
             action == 0 ? WL_POINTER_BUTTON_STATE_PRESSED
                         : WL_POINTER_BUTTON_STATE_RELEASED);
     }
-    wl_pointer_send_frame(wl->pointer_res);
+    wl_pointer_send_frame(pr);
     wl_display_flush_clients(wl->display);
     return true;
 }
@@ -772,24 +876,39 @@ bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
 /* 内部：发一个带 modifiers 的按键。mods 是 depressed 位掩码（bit0=Shift）。 */
 static bool key_with_mods(ld_wl_t *wl, int action, int evdev_code, uint32_t mods)
 {
-    if (!wl || !wl->keyboard_res || evdev_code < 0 || evdev_code > 255) return false;
+    if (!wl || evdev_code < 0 || evdev_code > 255) return false;
     ld_wl_surface_t *s = wl->focused;
     if (!s || s->destroyed || !s->mapped) return false;
 
-    /* 键盘焦点变化时必须先 enter，客户端才会接受 key 事件。用静态变量
-     * 记录上一次键盘焦点；pointer 点击窗口会更新 wl->focused。 */
-    static ld_wl_surface_t *kb_focus = NULL;
-    if (kb_focus != s) {
+    /* 必须用焦点 surface 所属客户端的 keyboard resource，多客户端下不串台 */
+    ld_client_input_t *ci = find_client_input(wl, wl_resource_get_client(s->resource));
+    struct wl_resource *kr = (ci && ci->keyboard_res) ? ci->keyboard_res : wl->keyboard_res;
+    if (!kr) return false;
+
+    /* 键盘焦点变化时必须先 enter，客户端才会接受 key 事件。
+     * 若旧焦点属于别的客户端，要先用它的 keyboard resource 发 leave。 */
+    if (wl->kb_focus_surf != s->resource) {
+        if (wl->kb_focus_surf) {
+            ld_wl_surface_t * olds = NULL;
+            for (ld_wl_surface_t *it = wl->surfaces; it; it = it->next)
+                if (it->resource == wl->kb_focus_surf) { olds = it; break; }
+            struct wl_resource *oldkr = kr;
+            if (olds) {
+                ld_client_input_t *oci = find_client_input(wl, wl_resource_get_client(olds->resource));
+                if (oci && oci->keyboard_res) oldkr = oci->keyboard_res;
+            }
+            wl_keyboard_send_leave(oldkr, next_serial(wl), wl->kb_focus_surf);
+        }
         struct wl_array keys;
         wl_array_init(&keys);
-        wl_keyboard_send_enter(wl->keyboard_res, next_serial(wl), s->resource, &keys);
+        wl_keyboard_send_enter(kr, next_serial(wl), s->resource, &keys);
         wl_array_release(&keys);
-        kb_focus = s;
+        wl->kb_focus_surf = s->resource;
     }
     /* 先同步 modifiers，再发 key（GTK/VTE 用 modifiers+keycode 解析字符） */
-    wl_keyboard_send_modifiers(wl->keyboard_res, next_serial(wl), mods, 0, 0, 0);
+    wl_keyboard_send_modifiers(kr, next_serial(wl), mods, 0, 0, 0);
     /* Wayland/XKB keycode = evdev + 8 */
-    wl_keyboard_send_key(wl->keyboard_res, next_serial(wl), 0,
+    wl_keyboard_send_key(kr, next_serial(wl), 0,
                          (uint32_t)(evdev_code + 8),
                          action == 0 ? WL_KEYBOARD_KEY_STATE_PRESSED
                                      : WL_KEYBOARD_KEY_STATE_RELEASED);
@@ -915,24 +1034,29 @@ bool ld_wl_touch(ld_wl_t *wl, int action, float x, float y)
     wl_fixed_t lx = wl_fixed_from_double((double)(x - s->x));
     wl_fixed_t ly = wl_fixed_from_double((double)(y - s->y));
 
-    if (wl->touch_res) {
+    /* 取目标 surface 所属客户端的 device resource，避免多客户端串台 */
+    ld_client_input_t *ci = find_client_input(wl, wl_resource_get_client(s->resource));
+    struct wl_resource *tr = (ci && ci->touch_res) ? ci->touch_res : wl->touch_res;
+    struct wl_resource *pr = (ci && ci->pointer_res) ? ci->pointer_res : wl->pointer_res;
+
+    if (tr) {
         if (action == 0) {
-            wl_touch_send_down(wl->touch_res, serial, 0, s->resource, 0, lx, ly);
-            wl_touch_send_frame(wl->touch_res);
+            wl_touch_send_down(tr, serial, 0, s->resource, 0, lx, ly);
+            wl_touch_send_frame(tr);
         } else if (action == 2) {
-            wl_touch_send_motion(wl->touch_res, 0, 0, lx, ly);
-            wl_touch_send_frame(wl->touch_res);
+            wl_touch_send_motion(tr, 0, 0, lx, ly);
+            wl_touch_send_frame(tr);
         } else if (action == 1) {
-            wl_touch_send_up(wl->touch_res, next_serial(wl), 0, 0);
-            wl_touch_send_frame(wl->touch_res);
+            wl_touch_send_up(tr, next_serial(wl), 0, 0);
+            wl_touch_send_frame(tr);
         }
-    } else if (wl->pointer_res) {
+    } else if (pr) {
         if (action == 0 || action == 2)
-            wl_pointer_send_motion(wl->pointer_res, 0, lx, ly);
+            wl_pointer_send_motion(pr, 0, lx, ly);
         if (action == 0)
-            wl_pointer_send_button(wl->pointer_res, next_serial(wl), 0, 0x110, WL_POINTER_BUTTON_STATE_PRESSED);
+            wl_pointer_send_button(pr, next_serial(wl), 0, 0x110, WL_POINTER_BUTTON_STATE_PRESSED);
         if (action == 1)
-            wl_pointer_send_button(wl->pointer_res, next_serial(wl), 0, 0x110, WL_POINTER_BUTTON_STATE_RELEASED);
+            wl_pointer_send_button(pr, next_serial(wl), 0, 0x110, WL_POINTER_BUTTON_STATE_RELEASED);
     }
     wl_display_flush_clients(wl->display);
     return true;
