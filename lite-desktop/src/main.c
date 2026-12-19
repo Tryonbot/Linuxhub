@@ -203,6 +203,13 @@ int main(int argc, char **argv)
         /* 2) Wayland 客户端窗口叠在背景上 */
         ld_wl_composite(wl, &fb);
 
+        /* 3) 真机诊断叠层：把命中链路画在屏幕下方，便于定位点击落到桌面的问题 */
+        {
+            ld_color_t dbg = {0xff, 0xe0, 0x40, 0xff};
+            ld_draw_text(&fb, 24, (int)fb.height - 110, ld_wl_diag_line(0), dbg, 1);
+            ld_draw_text(&fb, 24, (int)fb.height - 92, ld_wl_diag_line(1), dbg, 1);
+        }
+
         munmap(p, size);
 
         /* 3) 通知客户端渲染下一帧 */

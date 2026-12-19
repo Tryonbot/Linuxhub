@@ -121,4 +121,12 @@ void ld_wl_text(ld_wl_t *wl, const char *utf8, size_t len);
 /* 是否有已映射客户端窗口 */
 bool ld_wl_has_windows(ld_wl_t *wl);
 
+/* 真机诊断：记录一次指针事件的命中链路（在 ld_wl_pointer 内部也会自动调用）。 */
+void ld_wl_record_diag(ld_wl_t *wl, float x, float y, int action);
+
+/* 真机诊断：返回最近一次指针事件的命中链路快照（两行文本），供合成器画在屏幕上。
+ * line=0：指针坐标 / 命中 surface / mapped / 是否有 pointer+keyboard resource / surface 数
+ * line=1：每个 surface 的几何(x,y,w,h,mapped) 与当前 pointer/keyboard 焦点 */
+const char *ld_wl_diag_line(int line);
+
 #endif

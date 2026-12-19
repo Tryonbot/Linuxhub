@@ -856,6 +856,7 @@ static ld_wl_surface_t *hit_test(ld_wl_t *wl, float x, float y)
 bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
 {
     if (!wl) return false;
+    ld_wl_record_diag(wl, x, y, action);
     ld_wl_surface_t *s = hit_test(wl, x, y);
 
     /* 目标 surface 所属客户端的 pointer resource。多客户端下绝不能用全局单例，
@@ -871,7 +872,16 @@ bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
         if (ci) pr = ci->pointer_res;
     }
     if (!pr) pr = wl->pointer_res; /* 兜底（单客户端兼容） */
-    if (!pr) return false;
+
+    /* 命中窗口即设为键盘焦点（终端要点一下才能打字）。
+     * 关键：必须在任何提前 return 之前完成。旧代码把它放在 pr 检查之后，
+     * 一旦 pointer resource 拿不到就提前 return false，焦点永远切不到终端，
+     * 键盘事件发不进 VTE —— 这正是"点终端没反应 + 输入不进终端"的根因之一。 */
+    if (s && action == 0) wl->focused = s;
+
+    /* 拿不到 pointer resource 时：若已命中窗口，仍返回 true 消费事件，
+     * 绝不能 return false 让事件落到桌面（"点终端=点桌面"的直接原因）。 */
+    if (!pr) return s ? true : false;
 
     /* 焦点切换：GTK 只有在 pointer enter 之后才认为指针落在自己 surface 上，
      * 否则后续 motion/button 会被忽略。命中变化时必须 leave 旧的、enter 新的。 */
@@ -890,9 +900,6 @@ bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
         wl->pointer_focus = s;
         wl_pointer_send_frame(pr);
     }
-
-    /* 按下窗口即设为键盘焦点（终端要点一下才能打字） */
-    if (s && action == 0) wl->focused = s;
 
     if (!s) return false; /* 桌面空白处：交给 shell */
 
@@ -956,6 +963,54 @@ static bool key_with_mods(ld_wl_t *wl, int action, int evdev_code, uint32_t mods
                                      : WL_KEYBOARD_KEY_STATE_RELEASED);
     wl_display_flush_clients(wl->display);
     return true;
+}
+
+/* ================================================================
+ * 真机诊断快照：把命中链路关键状态写成两行文本，画在屏幕左下角。
+ * 用于定位"点终端却落到桌面"这类只在真机 GTK 生命周期下出现的问题。
+ * ================================================================ */
+static char g_diag0[256];
+static char g_diag1[512];
+
+void ld_wl_record_diag(ld_wl_t *wl, float x, float y, int action)
+{
+    if (!wl) return;
+    ld_wl_surface_t *hit = hit_test(wl, x, y);
+    int n = 0;
+    for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) if (!s->destroyed) n++;
+
+    const char *hitname = hit ? (hit->title[0] ? hit->title : hit->app_id) : "(none)";
+    int hit_pr = 0, hit_kr = 0;
+    if (hit) {
+        ld_client_input_t *ci = find_client_input(wl, wl_resource_get_client(hit->resource));
+        hit_pr = (ci && ci->pointer_res) ? 1 : 0;
+        hit_kr = (ci && ci->keyboard_res) ? 1 : 0;
+    }
+    snprintf(g_diag0, sizeof(g_diag0),
+             "IN a=%d (%.0f,%.0f) hit=%s map=%d buf=%dx%d pr=%d kr=%d nS=%d",
+             action, x, y, hitname,
+             hit ? (hit->mapped ? 1 : 0) : -1,
+             hit ? hit->buf_w : -1, hit ? hit->buf_h : -1,
+             hit_pr, hit_kr, n);
+
+    size_t off = 0;
+    off += (size_t)snprintf(g_diag1 + off, sizeof(g_diag1) - off, "W:");
+    for (ld_wl_surface_t *s = wl->surfaces; s && off < sizeof(g_diag1) - 80; s = s->next) {
+        if (s->destroyed) continue;
+        const char *nm = s->title[0] ? s->title : s->app_id;
+        if (!nm[0]) nm = "?";
+        off += (size_t)snprintf(g_diag1 + off, sizeof(g_diag1) - off,
+                 " [%s @%d,%d %dx%d m%d f%d]",
+                 nm, s->x, s->y, s->buf_w, s->buf_h,
+                 s->mapped ? 1 : 0, (wl->focused == s) ? 1 : 0);
+    }
+    off += (size_t)snprintf(g_diag1 + off, sizeof(g_diag1) - off,
+             " | pf=%s", wl->pointer_focus ? "yes" : "no");
+}
+
+const char *ld_wl_diag_line(int line)
+{
+    return line == 0 ? g_diag0 : g_diag1;
 }
 
 bool ld_wl_key(ld_wl_t *wl, int action, int evdev_code)
