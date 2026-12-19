@@ -656,6 +656,10 @@ static void seat_get_keyboard(struct wl_client *client,struct wl_resource *r,uin
                                 kfd, (uint32_t)(sizeof(ld_keymap_xkb) - 1));
         close(kfd); /* libwayland 在 send 时 dup 一份 */
     }
+    /* 必须发 repeat_info，否则 GDK3 回退查 GSettings 的 keyboard repeat 键，
+     * 容器里该 schema 缺失会触发 GLib-GIO-ERROR 致命错误，GTK 应用直接崩溃，
+     * 表现为"终端打不了字"。rate=0 表示禁用重复。 */
+    wl_keyboard_send_repeat_info(kr, 0, 0);
     if (wl) wl_keyboard_send_modifiers(kr, next_serial(wl), 0, 0, 0, 0);
 }
 static void seat_get_touch(struct wl_client *client,struct wl_resource *r,uint32_t id)
@@ -701,6 +705,59 @@ static void bind_shm(struct wl_client *client,void *data,uint32_t ver,uint32_t i
     wl_shm_send_format(r,WL_SHM_FORMAT_ARGB8888);
     wl_shm_send_format(r,WL_SHM_FORMAT_XRGB8888);
 }
+/* ================================================================
+ * wl_data_device_manager —— GDK3 绑定 wl_seat 的硬性前置条件。
+ * GDK3 在 gdk_registry_handle_global 里要求 wl_data_device_manager 存在，
+ * 否则会 postpone wl_seat 的绑定且永不执行 → GTK 应用拿不到 pointer/keyboard。
+ * 这里提供最小可用实现：global 存在 + 能创建空 data_device/data_source 即可。
+ * ================================================================ */
+static void dd_noop2(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
+static void dd_offer(struct wl_client *c, struct wl_resource *r, const char *m) {(void)c;(void)r;(void)m;}
+static void dd_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t a) {(void)c;(void)r;(void)a;}
+static void dd_start_drag(struct wl_client *c, struct wl_resource *r,
+                          struct wl_resource *src, struct wl_resource *origin,
+                          struct wl_resource *icon, uint32_t serial)
+{ (void)c;(void)r;(void)src;(void)origin;(void)icon;(void)serial; }
+static void dd_set_selection(struct wl_client *c, struct wl_resource *r,
+                             struct wl_resource *src, uint32_t serial)
+{ (void)c;(void)r;(void)src;(void)serial; }
+
+static const struct wl_data_source_interface data_source_impl = {
+    .offer = dd_offer, .destroy = dd_noop2, .set_actions = dd_set_actions,
+};
+static const struct wl_data_device_interface data_device_impl = {
+    .start_drag = dd_start_drag, .set_selection = dd_set_selection, .release = dd_noop2,
+};
+static void ddmgr_create_data_source(struct wl_client *client,
+                                     struct wl_resource *r, uint32_t id)
+{
+    struct wl_resource *ds = wl_resource_create(client, &wl_data_source_interface, 3, id);
+    if (!ds) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(ds, &data_source_impl, NULL, NULL);
+}
+static void ddmgr_get_data_device(struct wl_client *client,
+                                  struct wl_resource *r, uint32_t id,
+                                  struct wl_resource *seat)
+{
+    (void)seat;
+    struct wl_resource *dd = wl_resource_create(client, &wl_data_device_interface, 3, id);
+    if (!dd) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(dd, &data_device_impl, NULL, NULL);
+}
+static const struct wl_data_device_manager_interface ddmgr_impl = {
+    .create_data_source = ddmgr_create_data_source,
+    .get_data_device = ddmgr_get_data_device,
+};
+static void bind_data_device_manager(struct wl_client *client, void *data,
+                                     uint32_t ver, uint32_t id)
+{
+    (void)data;
+    struct wl_resource *r = wl_resource_create(client, &wl_data_device_manager_interface,
+                                                ver > 3 ? 3 : ver, id);
+    if (!r) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(r, &ddmgr_impl, NULL, NULL);
+}
+
 static void bind_seat(struct wl_client *client,void *data,uint32_t ver,uint32_t id)
 {
     (void)ver;
@@ -785,6 +842,7 @@ ld_wl_t *ld_wl_create(int width, int height, const char *socket_name)
 
     wl_global_create(wl->display, &wl_compositor_interface, 5, wl, bind_compositor);
     wl_global_create(wl->display, &wl_shm_interface, 1, wl, bind_shm);
+    wl_global_create(wl->display, &wl_data_device_manager_interface, 3, wl, bind_data_device_manager);
     wl_global_create(wl->display, &wl_seat_interface, 5, wl, bind_seat);
     wl_global_create(wl->display, &wl_output_interface, 2, wl, bind_output);
     wl_global_create(wl->display, &xdg_wm_base_interface, 7, wl, bind_xdg_wm);

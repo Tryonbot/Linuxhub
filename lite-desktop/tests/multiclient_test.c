@@ -37,7 +37,8 @@ static void kb_enter(void*d,struct wl_keyboard*kb,uint32_t s,struct wl_surface*s
 static void kb_leave(void*d,struct wl_keyboard*kb,uint32_t s,struct wl_surface*su){(void)d;(void)kb;(void)s;(void)su;}
 static void kb_key(void*d,struct wl_keyboard*kb,uint32_t s,uint32_t t,uint32_t key,uint32_t st){(void)d;(void)kb;(void)s;(void)t;if(st==1&&g_nkeys<64)g_keys[g_nkeys++]=key;g_key=1;}
 static void kb_mod(void*d,struct wl_keyboard*kb,uint32_t s,uint32_t a,uint32_t b,uint32_t c,uint32_t e){(void)d;(void)kb;(void)s;(void)a;(void)b;(void)c;(void)e;}
-static const struct wl_keyboard_listener kb_l={kb_keymap,kb_enter,kb_leave,kb_key,kb_mod};
+static void kb_repeat(void*d,struct wl_keyboard*kb,int32_t r,int32_t d2){(void)d;(void)kb;(void)r;(void)d2;}
+static const struct wl_keyboard_listener kb_l={kb_keymap,kb_enter,kb_leave,kb_key,kb_mod,kb_repeat};
 
 static void ptr_enter(void*d,struct wl_pointer*p,uint32_t s,struct wl_surface*su,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;(void)s;(void)su;(void)x;(void)y;g_ptr_enter=1;}
 static void ptr_leave(void*d,struct wl_pointer*p,uint32_t s,struct wl_surface*su){(void)d;(void)p;(void)s;(void)su;}
