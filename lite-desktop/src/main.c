@@ -206,8 +206,20 @@ int main(int argc, char **argv)
         /* 3) 真机诊断叠层：把命中链路画在屏幕下方，便于定位点击落到桌面的问题 */
         {
             ld_color_t dbg = {0xff, 0xe0, 0x40, 0xff};
-            ld_draw_text(&fb, 24, (int)fb.height - 110, ld_wl_diag_line(0), dbg, 1);
-            ld_draw_text(&fb, 24, (int)fb.height - 92, ld_wl_diag_line(1), dbg, 1);
+            ld_draw_text(&fb, 24, (int)fb.height - 128, ld_wl_diag_line(0), dbg, 1);
+            ld_draw_text(&fb, 24, (int)fb.height - 110, ld_wl_diag_line(1), dbg, 1);
+            /* 提交层诊断：写入 slot / 发送时刻 slot / 槽位错配累计。
+             * 副键盘弹出时若 MM 快速增长而画面闪，即为槽位错配未根治。 */
+            {
+                char sline[96];
+                int live = get_selected_idx_raw(ctx);
+                snprintf(sline, sizeof(sline),
+                         "SLOT w=%d live=%d MM=%lu FB=%d",
+                         idx, live, ld_producer_slot_mismatch_count(),
+                         is_fallback(ctx) ? 1 : 0);
+                ld_color_t cslot = {0xff, 0x60, 0xf0, 0xff};
+                ld_draw_text(&fb, 24, (int)fb.height - 92, sline, cslot, 1);
+            }
         }
 
         munmap(p, size);
@@ -217,7 +229,9 @@ int main(int argc, char **argv)
 
         /* ---- 提交帧 ---- */
         set_render_fence(ctx, -1);
-        trigger_refresh(ctx);
+        /* 报告本帧实际写入的 slot，而不是发送时刻重读的 shared index。
+         * 副键盘弹出会挪动宿主的合成节奏，使两者错开一帧 → 宿主展示旧 buffer → 终端闪。 */
+        trigger_refresh_idx(ctx, idx);
     }
 
     fprintf(stderr, "[lite-desktop] exiting\n");

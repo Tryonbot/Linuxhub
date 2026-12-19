@@ -46,6 +46,16 @@ void set_render_fence(display_ctx *ctx, int fence_fd);
 /* Signal the consumer that the current frame is done by sending one message (with
  * the render fence, if any) on the dedicated fence channel. No-op in fallback. */
 int  trigger_refresh(display_ctx *ctx);
+/* Like trigger_refresh(), but publishes the slot the producer ACTUALLY rendered
+ * into (the idx returned by get_selected_idx() at render time) instead of
+ * re-reading the shared index at send time. The host compares this byte with the
+ * slot it dequeued; announcing a slot that was not rendered makes it present a
+ * stale buffer -- the alternating window flash triggered by the IME resizing the
+ * SurfaceView. */
+int  trigger_refresh_idx(display_ctx *ctx, int rendered_idx);
+/* Diagnostic: count of frames where rendered_idx differed from the shared index
+ * at send time. Non-zero means the host may have been handed a stale slot. */
+unsigned long ld_producer_slot_mismatch_count(void);
 
 /* Pull one pending input event. Returns 1 if an event was written, 0 if none was
  * available, -1 on consumer loss. No-op (returns 0) in fallback.

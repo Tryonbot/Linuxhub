@@ -355,7 +355,15 @@ void set_render_fence(display_ctx *ctx, int fence_fd)
     ctx->pending_render_fence = fence_fd;
 }
 
-int trigger_refresh(display_ctx *ctx)
+/* Diagnostic: frames where the slot we actually rendered into differed from the
+ * shared index at send time. Non-zero => the host may present a stale slot. */
+static unsigned long g_slot_mismatch = 0;
+unsigned long ld_producer_slot_mismatch_count(void) { return g_slot_mismatch; }
+
+/* Common implementation. `rendered_idx` is the slot the producer wrote pixels
+ * into this frame (captured at the top of the render loop); -1 means "use the
+ * shared index at send time" for backwards compatibility. */
+static int trigger_refresh_common(display_ctx *ctx, int rendered_idx)
 {
     if (ctx->fallback) {
         if (ctx->pending_render_fence >= 0) {
@@ -376,11 +384,21 @@ int trigger_refresh(display_ctx *ctx)
      * buffer never fills; a momentary miss self-heals via the consumer's 5s
      * poll->fallback rather than freezing the compositor. data_fd's reverse direction
      * is intentionally left unused (reserved for future extension). */
-    /* HUSK-WD: the payload byte is the slot the producer just rendered into.
-     * The consumer must know WHICH slot this frame-done belongs to, otherwise a
-     * late message from the previous selection makes it present a slot that was
-     * never rendered (stale dock/panel block). */
-    char b = (char) get_selected_idx_raw (ctx);
+    /* HUSK-WD: the payload byte is the slot the producer ACTUALLY rendered into.
+     * The host compares it with the slot it dequeued; if they differ it drops the
+     * frame rather than presenting an unrendered buffer (the alternating flash).
+     *
+     * Previously this re-read get_selected_idx_raw() at SEND time. When the IME
+     * pops up, the host's display/compositor cadence shifts and can flip the
+     * shared index between our render and this send, so we announced a slot we
+     * never wrote -> host presents a stale buffer -> terminal window flashes.
+     * Prefer the captured rendered_idx when the caller supplies it. */
+    int live_idx = get_selected_idx_raw(ctx);
+    if (rendered_idx >= 0 && live_idx >= 0 && rendered_idx != live_idx) {
+        g_slot_mismatch++;
+    }
+    int payload_idx = (rendered_idx >= 0) ? rendered_idx : live_idx;
+    char b = (char) payload_idx;
     struct iovec iov = { .iov_base = &b, .iov_len = 1 };
     union {
         char buf[CMSG_SPACE(sizeof(int))];
@@ -409,6 +427,17 @@ int trigger_refresh(display_ctx *ctx)
         ctx->pending_render_fence = -1;
     }
     return 0;
+}
+
+int trigger_refresh_idx(display_ctx *ctx, int rendered_idx)
+{
+    return trigger_refresh_common(ctx, rendered_idx);
+}
+
+int trigger_refresh(display_ctx *ctx)
+{
+    /* Backwards-compatible: no captured idx, fall back to send-time shared index. */
+    return trigger_refresh_common(ctx, -1);
 }
 
 static int64_t monotonic_ms(void)
