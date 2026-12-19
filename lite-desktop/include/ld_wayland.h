@@ -46,6 +46,10 @@ typedef struct ld_wl_surface {
     int    win_w, win_h;               /* xdg_toplevel configure 的期望尺寸 */
     bool   mapped;                     /* 已 commit 且 attach 了 buffer */
     bool   destroyed;
+    bool   is_cursor;                  /* wl_pointer.set_cursor 指定的光标 surface：
+                                        * 不参与合成显示，也不参与命中/焦点。GTK 会在
+                                        * commit 光标图片后把它当普通 surface 混进来，
+                                        * 若不标记会在屏幕上显示成鼠标指针并吞掉点击。 */
 
     struct wl_resource *xdg_surface_res;
     struct wl_resource *xdg_toplevel_res;

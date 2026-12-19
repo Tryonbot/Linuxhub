@@ -611,9 +611,18 @@ static const struct xdg_wm_base_interface xdg_wm_base_impl = {
  * GTK 等大型 toolkit 一定会发这些请求，所以这里提供 no-op 实现。 */
 static void dev_noop(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
 static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
-                               uint32_t serial, struct wl_resource *surf,
+                               uint32_t serial, struct wl_resource *cursor_sres,
                                int32_t x, int32_t y)
-{ (void)c;(void)r;(void)serial;(void)surf;(void)x;(void)y; }
+{
+    (void)c;(void)r;(void)serial;(void)x;(void)y;
+    /* GTK 把光标图片 attach 到一个 wl_surface 并 commit，然后才用 set_cursor
+     * 把它交给合成器当鼠标指针。我们不渲染系统光标，但必须认出这个 surface：
+     * 否则它会作为普通窗口混进 surfaces 链表——被 blit 到屏幕上（用户看到凭空
+     * 出现的"鼠标指针"），又参与命中测试抢占点击和键盘焦点，导致"打开文件过
+     * 一会就控制不了"。标记为 cursor 后合成/命中/焦点全部跳过它。 */
+    ld_wl_surface_t *cs = surf(cursor_sres);
+    if (cs) cs->is_cursor = true;
+}
 static const struct wl_pointer_interface pointer_impl = {
     .release = dev_noop, .set_cursor = pointer_set_cursor,
 };
@@ -878,7 +887,7 @@ int ld_wl_composite(ld_wl_t *wl, ld_fb_t *fb)
     int n = 0;
     g_ld_composite_frames++;
     for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) {
-        if (s->destroyed || !s->mapped) continue;
+        if (s->destroyed || !s->mapped || s->is_cursor) continue;
         if (!s->pixels || s->buf_w <= 0 || s->buf_h <= 0 || s->stride <= 0)
             g_ld_empty_frames++;  /* 本应显示却无像素：这一帧会闪 */
         blit_surface(fb, s);
@@ -913,7 +922,7 @@ static ld_wl_surface_t *hit_test(ld_wl_t *wl, float x, float y)
 {
     ld_wl_surface_t *hit = NULL;
     for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) {
-        if (s->destroyed || !s->mapped || s->buf_w <= 0) continue;
+        if (s->destroyed || !s->mapped || s->is_cursor || s->buf_w <= 0) continue;
         if (x >= s->x && x < s->x + s->buf_w && y >= s->y && y < s->y + s->buf_h)
             hit = s; /* 取最上层命中 */
     }
