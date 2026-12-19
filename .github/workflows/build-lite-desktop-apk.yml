@@ -119,9 +119,8 @@ jobs:
           APK=app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk
           TAG=lite-desktop-firefox
           gh release delete "$TAG" --yes 2>/dev/null || true
-          git tag -f "$TAG" >/dev/null 2>&1 || true
-          git push -f origin "$TAG" >/dev/null 2>&1 || true
-          gh release create "$TAG" "$APK" \
+          gh api repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG -X DELETE 2>/dev/null || true
+          gh release create "$TAG" "$APK" --target "$GITHUB_SHA" \
             --title "LinuxHub LiteDesktop（含 Firefox 浏览器）" \
             --notes "自研 lite-desktop Wayland 桌面 + Firefox 161 浏览器。补齐 wl_subcompositor 协议，Firefox 走软件渲染。临时签名，安装前需卸载旧版。"
           echo "Release: https://github.com/Tryonbot/Linuxhub/releases/tag/$TAG"
