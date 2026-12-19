@@ -769,7 +769,8 @@ bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
     return true;
 }
 
-bool ld_wl_key(ld_wl_t *wl, int action, int evdev_code)
+/* 内部：发一个带 modifiers 的按键。mods 是 depressed 位掩码（bit0=Shift）。 */
+static bool key_with_mods(ld_wl_t *wl, int action, int evdev_code, uint32_t mods)
 {
     if (!wl || !wl->keyboard_res || evdev_code < 0 || evdev_code > 255) return false;
     ld_wl_surface_t *s = wl->focused;
@@ -785,14 +786,120 @@ bool ld_wl_key(ld_wl_t *wl, int action, int evdev_code)
         wl_array_release(&keys);
         kb_focus = s;
     }
+    /* 先同步 modifiers，再发 key（GTK/VTE 用 modifiers+keycode 解析字符） */
+    wl_keyboard_send_modifiers(wl->keyboard_res, next_serial(wl), mods, 0, 0, 0);
     /* Wayland/XKB keycode = evdev + 8 */
     wl_keyboard_send_key(wl->keyboard_res, next_serial(wl), 0,
                          (uint32_t)(evdev_code + 8),
                          action == 0 ? WL_KEYBOARD_KEY_STATE_PRESSED
                                      : WL_KEYBOARD_KEY_STATE_RELEASED);
-    wl_keyboard_send_modifiers(wl->keyboard_res, next_serial(wl), 0, 0, 0, 0);
     wl_display_flush_clients(wl->display);
     return true;
+}
+
+bool ld_wl_key(ld_wl_t *wl, int action, int evdev_code)
+{
+    return key_with_mods(wl, action, evdev_code, 0);
+}
+
+/* ASCII 字符 → (evdev keycode, shift) 。标准 Linux evdev + US keymap。
+ * 返回 false 表示该字符无法用按键表达（非 ASCII/控制字符另处理）。 */
+static bool ascii_to_key(unsigned char c, int *evdev, bool *shift)
+{
+    *shift = false;
+    /* 字母的 evdev 码不是按字母序排列，必须与 Android WdKeyInput.kt 的
+     * keyCodeToEvdev 表逐项一致（标准 Linux input-event-codes.h）。 */
+    switch (c) {
+    case 'a': case 'A': *evdev = 30; break;
+    case 'b': case 'B': *evdev = 48; break;
+    case 'c': case 'C': *evdev = 46; break;
+    case 'd': case 'D': *evdev = 32; break;
+    case 'e': case 'E': *evdev = 18; break;
+    case 'f': case 'F': *evdev = 33; break;
+    case 'g': case 'G': *evdev = 34; break;
+    case 'h': case 'H': *evdev = 35; break;
+    case 'i': case 'I': *evdev = 23; break;
+    case 'j': case 'J': *evdev = 36; break;
+    case 'k': case 'K': *evdev = 37; break;
+    case 'l': case 'L': *evdev = 38; break;
+    case 'm': case 'M': *evdev = 50; break;
+    case 'n': case 'N': *evdev = 49; break;
+    case 'o': case 'O': *evdev = 24; break;
+    case 'p': case 'P': *evdev = 25; break;
+    case 'q': case 'Q': *evdev = 16; break;
+    case 'r': case 'R': *evdev = 19; break;
+    case 's': case 'S': *evdev = 31; break;
+    case 't': case 'T': *evdev = 20; break;
+    case 'u': case 'U': *evdev = 22; break;
+    case 'v': case 'V': *evdev = 47; break;
+    case 'w': case 'W': *evdev = 17; break;
+    case 'x': case 'X': *evdev = 45; break;
+    case 'y': case 'Y': *evdev = 21; break;
+    case 'z': case 'Z': *evdev = 44; break;
+    default: break;
+    }
+    if (*evdev) { if (c >= 'A' && c <= 'Z') *shift = true; return true; }
+    if (c >= '1' && c <= '9') { *evdev = 2 + (c - '1'); return true; }
+    switch (c) {
+    case '0': *evdev = 11; return true;
+    case ' ': *evdev = 57; return true;
+    case '\n': case '\r': *evdev = 28; return true;   /* KEY_ENTER */
+    case '\b': *evdev = 14; return true;              /* KEY_BACKSPACE */
+    case '\t': *evdev = 15; return true;              /* KEY_TAB */
+    case '-': *evdev = 12; return true;
+    case '_': *evdev = 12; *shift = true; return true;
+    case '=': *evdev = 13; return true;
+    case '+': *evdev = 13; *shift = true; return true;
+    case '[': *evdev = 26; return true;
+    case ']': *evdev = 27; return true;
+    case '{': *evdev = 26; *shift = true; return true;
+    case '}': *evdev = 27; *shift = true; return true;
+    case '\\': *evdev = 43; return true;
+    case '|': *evdev = 43; *shift = true; return true;
+    case ';': *evdev = 39; return true;
+    case ':': *evdev = 39; *shift = true; return true;
+    case '\'': *evdev = 40; return true;
+    case '"': *evdev = 40; *shift = true; return true;
+    case '`': *evdev = 41; return true;
+    case '~': *evdev = 41; *shift = true; return true;
+    case ',': *evdev = 51; return true;
+    case '.': *evdev = 52; return true;
+    case '/': *evdev = 53; return true;
+    case '<': *evdev = 51; *shift = true; return true;
+    case '>': *evdev = 52; *shift = true; return true;
+    case '?': *evdev = 53; *shift = true; return true;
+    case '!': *evdev = 2;  *shift = true; return true;
+    case '@': *evdev = 3;  *shift = true; return true;
+    case '#': *evdev = 4;  *shift = true; return true;
+    case '$': *evdev = 5;  *shift = true; return true;
+    case '%': *evdev = 6;  *shift = true; return true;
+    case '^': *evdev = 7;  *shift = true; return true;
+    case '&': *evdev = 8;  *shift = true; return true;
+    case '*': *evdev = 9;  *shift = true; return true;
+    case '(': *evdev = 10; *shift = true; return true;
+    case ')': *evdev = 11; *shift = true; return true;
+    default: return false;
+    }
+}
+
+void ld_wl_text(ld_wl_t *wl, const char *utf8, size_t len)
+{
+    if (!wl || !utf8) return;
+    const uint32_t SHIFT_MOD = 1u; /* modifier bit0 = Shift */
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)utf8[i];
+        int evdev = 0; bool shift = false;
+        if (!ascii_to_key(c, &evdev, &shift)) continue; /* 非 ASCII 跳过 */
+        if (shift) {
+            /* Shift 按下（LEFTSHIFT evdev=42）+ modifier 生效 */
+            key_with_mods(wl, 0, 42, SHIFT_MOD);
+        }
+        key_with_mods(wl, 0, evdev, shift ? SHIFT_MOD : 0);
+        key_with_mods(wl, 1, evdev, shift ? SHIFT_MOD : 0);
+        if (shift) {
+            key_with_mods(wl, 1, 42, 0);
+        }
+    }
 }
 
 bool ld_wl_touch(ld_wl_t *wl, int action, float x, float y)

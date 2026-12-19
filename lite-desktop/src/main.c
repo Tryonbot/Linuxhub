@@ -28,6 +28,10 @@
 static volatile int g_running = 1;
 static void on_sigint(int s) { (void)s; g_running = 0; }
 
+/* 软键盘文本载荷缓冲（INPUT_TYPE_TEXT_INPUT 的变长 UTF-8 字节） */
+#define TEXT_BUF_MAX 4096
+static unsigned char g_text_buf[TEXT_BUF_MAX];
+
 /* dock 应用启动回调：由 ld_shell 在 dock 点击时调用 */
 static ld_apps_t g_apps;
 static void on_app_launch(int index, void *userdata)
@@ -157,8 +161,18 @@ int main(int argc, char **argv)
                 /* Android 发来的 keycode 已是 evdev 码，转发给聚焦窗口（终端）。
                  * action: 0=DOWN 1=UP（与 WdBridge.Input 一致）。 */
                 ld_wl_key(wl, ev.key.action, ev.key.keycode);
+            } else if (ev.type == INPUT_TYPE_TEXT_INPUT) {
+                /* 软键盘（Gboard/系统输入法）打出的字符走这条变长文本通道，
+                 * 头里的 size 后面跟原始 UTF-8 字节。必须立刻读走载荷，否则
+                 * 协议会话会卡在"载荷未读"状态。转成按键发给聚焦窗口。 */
+                uint32_t sz = ev.text_input.size;
+                if (sz > 0 && sz <= TEXT_BUF_MAX) {
+                    int got = poll_input_event_extend_data(ctx, g_text_buf, sz, 0);
+                    if (got == 1)
+                        ld_wl_text(wl, (const char *)g_text_buf, sz);
+                }
             }
-            /* AXIS(滚动)/TEXT_INPUT/REFRESH 留作后续扩展 */
+            /* AXIS(滚动)/REFRESH 留作后续扩展 */
         }
         /* 回收已退出的应用子进程，避免僵尸 */
         ld_apps_reap();

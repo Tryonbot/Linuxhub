@@ -100,6 +100,12 @@ bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y);
  * keycode 是 Linux evdev 码（原生值，函数内部 +8 转 XKB keycode）。 */
 bool ld_wl_key(ld_wl_t *wl, int action, int evdev_code);
 
+/* 把一段 UTF-8 文本发给当前键盘焦点窗口。软键盘（Gboard/系统输入法）打出的
+ * 普通字符走 INPUT_TYPE_TEXT_INPUT 通道，不是逐键的 INPUT_TYPE_KEY；这里把
+ * ASCII 字符按 US keymap 转成按键序列（含 Shift），换行/退格/Tab 特殊处理，
+ * 让终端能真正收到命令。非 ASCII 字符跳过（终端命令以 ASCII 为主）。 */
+void ld_wl_text(ld_wl_t *wl, const char *utf8, size_t len);
+
 /* 是否有已映射客户端窗口 */
 bool ld_wl_has_windows(ld_wl_t *wl);
 
