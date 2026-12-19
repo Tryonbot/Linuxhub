@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/time.h>
@@ -821,7 +822,30 @@ int poll_buffer_ready(display_ctx *ctx, int timeout_ms)
             return -1;
         }
     }
-    if (!lost) return (channels[0].revents & POLLIN) != 0;
+    if (!lost && (channels[0].revents & POLLIN)) {
+        /* HUSK-WD pacing: the consumer writes +1 to this eventfd for EVERY
+         * dequeueBuffer()/select_dmabuf() it performs. We MUST consume the token
+         * here, otherwise (counter-mode eventfd) it stays readable forever and
+         * the producer free-runs: it renders + sends a frame-done for every spin
+         * of the loop, flooding the fence socket with stale frame-done messages.
+         * The consumer then reads an old message whose slot != the slot it just
+         * dequeued, cancels the buffer, and drops frame after frame -> the
+         * "extremely laggy" desktop. Draining the token re-establishes strict
+         * 1:1 producer/consumer pacing: one rendered frame per consumer buffer.
+         * A plain eventfd_read clears the whole accumulated count at once. */
+        eventfd_t tokens;
+        ssize_t rd;
+        do {
+            rd = eventfd_read(ctx->buf_ready_efd, &tokens);
+        } while (rd < 0 && errno == EINTR);
+        if (rd < 0) {
+            enter_fallback(ctx);
+            errno = EPROTO;
+            return -1;
+        }
+        return 1;
+    }
+    if (!lost) return 0;
     enter_fallback(ctx);
     errno = error;
     return -1;
