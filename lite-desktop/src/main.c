@@ -33,6 +33,9 @@ static ld_apps_t g_apps;
 static void on_app_launch(int index, void *userdata)
 {
     (void)userdata;
+    /* 长按/连续点击时 WD 链可能发来多个 DOWN，若每次都 fork 就会堆叠出一堆
+     * 终端窗口，视觉上表现为"反复打开关闭"。已在运行的 app 直接忽略重复启动。 */
+    if (ld_apps_is_running(index)) return;
     ld_apps_launch(&g_apps, index);
 }
 
@@ -150,8 +153,12 @@ int main(int argc, char **argv)
                 int consumed = ld_wl_touch(wl, ev.touch.action, ev.touch.x, ev.touch.y);
                 if (!consumed)
                     ld_shell_touch(&shell, ev.touch.action, ev.touch.x, ev.touch.y, (int)w, (int)h);
+            } else if (ev.type == INPUT_TYPE_KEY) {
+                /* Android 发来的 keycode 已是 evdev 码，转发给聚焦窗口（终端）。
+                 * action: 0=DOWN 1=UP（与 WdBridge.Input 一致）。 */
+                ld_wl_key(wl, ev.key.action, ev.key.keycode);
             }
-            /* AXIS(滚动)/KEY/REFRESH 留作后续扩展 */
+            /* AXIS(滚动)/TEXT_INPUT/REFRESH 留作后续扩展 */
         }
         /* 回收已退出的应用子进程，避免僵尸 */
         ld_apps_reap();

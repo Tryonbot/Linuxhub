@@ -96,6 +96,10 @@ bool ld_wl_touch(ld_wl_t *wl, int action, float x, float y);
  * 返回 true 表示被某个 Wayland 窗口消费。 */
 bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y);
 
+/* 把按键事件转发给当前键盘焦点窗口。action: 0=按下 1=抬起；
+ * keycode 是 Linux evdev 码（原生值，函数内部 +8 转 XKB keycode）。 */
+bool ld_wl_key(ld_wl_t *wl, int action, int evdev_code);
+
 /* 是否有已映射客户端窗口 */
 bool ld_wl_has_windows(ld_wl_t *wl);
 

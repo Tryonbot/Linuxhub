@@ -21,6 +21,8 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <fcntl.h>
+#include "ld_keymap.h"
 
 /* ---------- 内部：buffer 元数据（挂在 wl_buffer 的 user_data 上） ---------- */
 typedef struct buf_meta {
@@ -47,6 +49,32 @@ static ld_wl_surface_t *surf(struct wl_resource *r)
     return r ? (ld_wl_surface_t *)wl_resource_get_user_data(r) : NULL;
 }
 static uint32_t next_serial(ld_wl_t *wl) { return ++wl->serial; }
+
+/* 创建一个只读、可 mmap 的 fd，内容是 XKB keymap 文本。
+ * wl_keyboard.keymap 要求 fd 的内容客户端能映射；memfd 最合适，
+ * 某些容器 seccomp 禁用 memfd_create 时回退到 tmpfile+unlink。 */
+static int make_keymap_fd(void)
+{
+    int fd = -1;
+#ifdef __linux__
+    fd = memfd_create("ld-keymap", 0);
+#endif
+    if (fd < 0) {
+        char path[] = "/tmp/ld-keymap-XXXXXX";
+        fd = mkstemp(path);
+        if (fd >= 0) unlink(path);
+    }
+    if (fd < 0) return -1;
+    const unsigned char *p = ld_keymap_xkb;
+    size_t remain = sizeof(ld_keymap_xkb) - 1; /* 去掉末尾 NUL */
+    while (remain) {
+        ssize_t n = write(fd, p, remain);
+        if (n <= 0) { close(fd); return -1; }
+        p += n; remain -= (size_t)n;
+    }
+    lseek(fd, 0, SEEK_SET);
+    return fd;
+}
 
 /* ================================================================
  * wl_buffer
@@ -501,6 +529,16 @@ static void seat_get_keyboard(struct wl_client *client,struct wl_resource *r,uin
     if(!kr){wl_client_post_no_memory(client);return;}
     wl_resource_set_implementation(kr,&keyboard_impl,wl_resource_get_user_data(r),NULL);
     ld_wl_t *wl=(ld_wl_t*)wl_resource_get_user_data(r); if(wl) wl->keyboard_res=kr;
+
+    /* 客户端拿到 keyboard 后必须立刻收到 keymap，否则 GTK/VTE 无法把
+     * keycode 翻译成字符（终端表现为"按键没反应"）。 */
+    int kfd = make_keymap_fd();
+    if (kfd >= 0) {
+        wl_keyboard_send_keymap(kr, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
+                                kfd, (uint32_t)(sizeof(ld_keymap_xkb) - 1));
+        close(kfd); /* libwayland 在 send 时 dup 一份 */
+    }
+    wl_keyboard_send_modifiers(kr, next_serial(wl), 0, 0, 0, 0);
 }
 static void seat_get_touch(struct wl_client *client,struct wl_resource *r,uint32_t id)
 {
@@ -707,6 +745,9 @@ bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
         wl_pointer_send_frame(wl->pointer_res);
     }
 
+    /* 按下窗口即设为键盘焦点（终端要点一下才能打字） */
+    if (s && action == 0) wl->focused = s;
+
     if (!s) return false; /* 桌面空白处：交给 shell */
 
     wl_fixed_t lx = wl_fixed_from_double((double)(x - s->x));
@@ -724,6 +765,32 @@ bool ld_wl_pointer(ld_wl_t *wl, int action, float x, float y)
                         : WL_POINTER_BUTTON_STATE_RELEASED);
     }
     wl_pointer_send_frame(wl->pointer_res);
+    wl_display_flush_clients(wl->display);
+    return true;
+}
+
+bool ld_wl_key(ld_wl_t *wl, int action, int evdev_code)
+{
+    if (!wl || !wl->keyboard_res || evdev_code < 0 || evdev_code > 255) return false;
+    ld_wl_surface_t *s = wl->focused;
+    if (!s || s->destroyed || !s->mapped) return false;
+
+    /* 键盘焦点变化时必须先 enter，客户端才会接受 key 事件。用静态变量
+     * 记录上一次键盘焦点；pointer 点击窗口会更新 wl->focused。 */
+    static ld_wl_surface_t *kb_focus = NULL;
+    if (kb_focus != s) {
+        struct wl_array keys;
+        wl_array_init(&keys);
+        wl_keyboard_send_enter(wl->keyboard_res, next_serial(wl), s->resource, &keys);
+        wl_array_release(&keys);
+        kb_focus = s;
+    }
+    /* Wayland/XKB keycode = evdev + 8 */
+    wl_keyboard_send_key(wl->keyboard_res, next_serial(wl), 0,
+                         (uint32_t)(evdev_code + 8),
+                         action == 0 ? WL_KEYBOARD_KEY_STATE_PRESSED
+                                     : WL_KEYBOARD_KEY_STATE_RELEASED);
+    wl_keyboard_send_modifiers(wl->keyboard_res, next_serial(wl), 0, 0, 0, 0);
     wl_display_flush_clients(wl->display);
     return true;
 }
