@@ -866,12 +866,21 @@ void ld_wl_dispatch(ld_wl_t *wl, int timeout_ms)
     wl_display_flush_clients(wl->display);
 }
 
+/* 闪烁诊断：累计"surface 标记 mapped 却没有有效像素"的合成帧数。
+ * 真机终端若反复处于该状态，blit 会跳过它 → 该帧窗口消失 → 闪烁。
+ * 计数增长说明是 buffer/像素生命周期问题；计数为 0 说明闪烁在 dmabuf 提交层。 */
+unsigned long g_ld_empty_frames = 0;
+unsigned long g_ld_composite_frames = 0;
+
 int ld_wl_composite(ld_wl_t *wl, ld_fb_t *fb)
 {
     if (!wl) return 0;
     int n = 0;
+    g_ld_composite_frames++;
     for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) {
         if (s->destroyed || !s->mapped) continue;
+        if (!s->pixels || s->buf_w <= 0 || s->buf_h <= 0 || s->stride <= 0)
+            g_ld_empty_frames++;  /* 本应显示却无像素：这一帧会闪 */
         blit_surface(fb, s);
         n++;
     }
@@ -1014,9 +1023,10 @@ static bool key_with_mods(ld_wl_t *wl, int action, int evdev_code, uint32_t mods
     }
     /* 先同步 modifiers，再发 key（GTK/VTE 用 modifiers+keycode 解析字符） */
     wl_keyboard_send_modifiers(kr, next_serial(wl), mods, 0, 0, 0);
-    /* Wayland/XKB keycode = evdev + 8 */
+    /* 发 raw evdev 码：GDK3 客户端会自己 +8 转成 XKB keycode 查 keymap。
+     * 若这里再 +8 会变成 evdev+16，导致按键整体偏移 8（backspace→u）。 */
     wl_keyboard_send_key(kr, next_serial(wl), 0,
-                         (uint32_t)(evdev_code + 8),
+                         (uint32_t)evdev_code,
                          action == 0 ? WL_KEYBOARD_KEY_STATE_PRESSED
                                      : WL_KEYBOARD_KEY_STATE_RELEASED);
     wl_display_flush_clients(wl->display);
@@ -1063,7 +1073,8 @@ void ld_wl_record_diag(ld_wl_t *wl, float x, float y, int action)
                  s->mapped ? 1 : 0, (wl->focused == s) ? 1 : 0);
     }
     off += (size_t)snprintf(g_diag1 + off, sizeof(g_diag1) - off,
-             " | pf=%s", wl->pointer_focus ? "yes" : "no");
+             " | pf=%s EF=%lu/%lu", wl->pointer_focus ? "yes" : "no",
+             g_ld_empty_frames, g_ld_composite_frames);
 }
 
 const char *ld_wl_diag_line(int line)
