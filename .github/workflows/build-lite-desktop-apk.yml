@@ -46,6 +46,23 @@ jobs:
           test -s app/src/main/assets/lite-desktop/lib/libffi.so.8 || { echo "缺少 libffi"; exit 1; }
           echo "lite-desktop assets 齐全"
 
+      - name: Download Firefox archive (cloud network)
+        run: |
+          set -e
+          mkdir -p app/src/main/assets/offline/firefox
+          DEST=app/src/main/assets/offline/firefox/firefox-161.0-linux-aarch64-zh-CN.tar.xz
+          # 84MB 包在沙箱本地下载会被带宽锁死；云端 Actions 高速直取 Mozilla 官方源。
+          curl -fL --retry 5 --retry-delay 5 \
+            -o "$DEST" \
+            "https://ftp.mozilla.org/pub/firefox/releases/161.0/linux-aarch64/zh-CN/firefox-161.0.tar.xz"
+          SIZE=$(stat -c%s "$DEST")
+          SHA=$(sha256sum "$DEST" | awk '{print $1}')
+          echo "Firefox size=$SIZE sha=$SHA"
+          test "$SIZE" = "84556472" || { echo "Firefox 包大小不符: $SIZE"; exit 1; }
+          test "$SHA" = "5fe65ed24bf02d0a46a78a814548da8e7f6340eecf410ff4607bbd3f0e4a5096" || { echo "Firefox SHA256 不符: $SHA"; exit 1; }
+          ls -lh "$DEST"
+          echo "Firefox 资产已就位（SHA256 与 FirefoxProduct 声明一致）"
+
       - name: Accept Android SDK licenses
         run: |
           # 与 KDE 分支一致：只接受 license，SDK platform/NDK 交给 AGP 按需自动下载。
@@ -80,6 +97,9 @@ jobs:
           test -n "$APK" || { echo "未找到 APK"; exit 1; }
           cp "$APK" app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk
           ls -lh app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk
+          # 确认 Firefox 84MB 包已打进 APK
+          unzip -l app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk | grep 'assets/offline/firefox/firefox-161.0-linux-aarch64-zh-CN.tar.xz' || { echo "APK 内缺 Firefox 包"; exit 1; }
+          echo "Firefox 包已打进 APK"
           # 校验签名 v2/v3
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify \
             app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk && echo "签名校验通过" || true
@@ -90,3 +110,18 @@ jobs:
           name: LinuxHub-LiteDesktop
           path: app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk
           if-no-files-found: error
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/LinuxHub-LiteDesktop.apk
+          TAG=lite-desktop-firefox
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          git tag -f "$TAG" >/dev/null 2>&1 || true
+          git push -f origin "$TAG" >/dev/null 2>&1 || true
+          gh release create "$TAG" "$APK" \
+            --title "LinuxHub LiteDesktop（含 Firefox 浏览器）" \
+            --notes "自研 lite-desktop Wayland 桌面 + Firefox 161 浏览器。补齐 wl_subcompositor 协议，Firefox 走软件渲染。临时签名，安装前需卸载旧版。"
+          echo "Release: https://github.com/Tryonbot/Linuxhub/releases/tag/$TAG"

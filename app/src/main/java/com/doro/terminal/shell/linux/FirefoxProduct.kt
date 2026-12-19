@@ -26,8 +26,9 @@ internal object FirefoxProduct {
     const val ARCHIVE_SHA256 =
         "5fe65ed24bf02d0a46a78a814548da8e7f6340eecf410ff4607bbd3f0e4a5096"
 
-    /** 版本 + 资产指纹一起进标记，换包自动重装。 */
-    val VERSION_TAG: String = "firefox-161.0-$ARCHIVE_SHA256"
+    /** 版本 + 资产指纹一起进标记，换包自动重装。
+     *  v2：随 lite-desktop Firefox 支持一起发布，强制老容器重跑安装。 */
+    val VERSION_TAG: String = "firefox-161.0-v2-$ARCHIVE_SHA256"
 
     const val BINARY_PATH = "opt/firefox/firefox"
     const val STAGE_DIR = "tmp/doro-firefox"
