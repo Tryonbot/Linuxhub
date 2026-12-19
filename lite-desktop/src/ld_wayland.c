@@ -26,11 +26,13 @@
 
 /* ---------- 内部：buffer 元数据（挂在 wl_buffer 的 user_data 上） ---------- */
 typedef struct buf_meta {
+    struct wl_resource *buffer_res; /* wl_buffer resource，用于发 release */
     void   *pixels;                 /* 指向 shm pool mmap 区 + offset */
     int     width, height, stride;
     uint32_t format;
     struct wl_listener destroy_l;   /* buffer 销毁时清理 surface 引用 */
     ld_wl_surface_t *surface;       /* attach 到哪个 surface（attach 时填） */
+    bool    released;               /* 当前这一轮是否已发 release（幂等去重） */
 } buf_meta_t;
 
 typedef struct {
@@ -56,7 +58,7 @@ typedef struct ld_client_input {
 
 /* ---------- 前向 ---------- */
 static void xdg_surface_configure(ld_wl_surface_t *s);
-static void surface_release_buffer(ld_wl_surface_t *s);
+static void buffer_release(buf_meta_t *m);
 
 /* ---------- 通用工具 ---------- */
 static ld_wl_surface_t *surf(struct wl_resource *r)
@@ -150,14 +152,25 @@ static int make_keymap_fd(void)
 /* ================================================================
  * wl_buffer
  * ================================================================ */
-static void bufmeta_destroy_handler(struct wl_listener *listener, void *data)
+static void bufmeta_destroy_handler(struct wl_listener *listener, void *void_data)
 {
-    (void)data;
+    (void)void_data;
     buf_meta_t *m = wl_container_of(listener, m, destroy_l);
     if (m->surface) {
         ld_wl_surface_t *s = m->surface;
-        if (s->buffer_meta == m) surface_release_buffer(s);
+        /* 关键修复（整屏闪烁）：wl_buffer 被客户端销毁 != 窗口取消映射。
+         * GTK/Qt 每帧"销毁旧 buffer、重建新 buffer"是常规回收行为；旧代码在这里
+         * 调 surface_release_buffer() 把 mapped 置 false，窗口就在"销毁→重新
+         * commit"之间消失一帧，高频重复即表现为整屏闪烁。
+         * 现在只断开像素引用、保留 mapped 状态；新 buffer 会在随后的 commit
+         * 里补上。窗口真正取消映射只由 set_minimized / surface 销毁处理。 */
+        if (s->buffer_meta == m) {
+            s->buffer_meta = NULL;
+            s->pixels = NULL;
+            s->buf_w = s->buf_h = 0;
+        }
         if (s->attached_meta == m) s->attached_meta = NULL;
+        m->surface = NULL;
     }
     wl_list_remove(&m->destroy_l.link);
     free(m);
@@ -199,6 +212,7 @@ static void shm_pool_create_buffer(struct wl_client *client, struct wl_resource 
     buf_meta_t *m = calloc(1, sizeof(*m));
     if (!m) { wl_resource_destroy(bres); wl_client_post_no_memory(client); return; }
 
+    m->buffer_res = bres;  /* 保存 resource，合成完像素后用它发 wl_buffer.release */
     m->width = w; m->height = h; m->stride = stride; m->format = format;
     m->pixels = (pool && pool->base && pool->base != MAP_FAILED)
               ? (unsigned char *)pool->base + offset : NULL;
@@ -249,16 +263,21 @@ static const struct wl_shm_interface shm_impl = {
 };
 
 /* ================================================================
- * wl_surface
- * ================================================================ */
-static void surface_release_buffer(ld_wl_surface_t *s)
+ * wl_buffer.release
+ * 合成器"用完了这块 buffer 的像素"后必须通知客户端，客户端才会把它放回
+ * 可复用池。从没发过 release 时，GTK/Qt 认为所有 buffer 都被合成器占用，
+ * 只能不停 destroy + create 新 buffer；每次 destroy 又会牵动 surface 状态，
+ * 这就是整屏闪烁的根源。released 标志保证同一块 buffer 只发一次。 */
+static void buffer_release(buf_meta_t *m)
 {
-    s->buffer_meta = NULL;
-    s->pixels = NULL;
-    s->buf_w = s->buf_h = 0;
-    s->mapped = false;
+    if (!m || m->released || !m->buffer_res) return;
+    m->released = true;
+    wl_buffer_send_release(m->buffer_res);
 }
 
+/* ================================================================
+ * wl_surface
+ * ================================================================ */
 static void surface_destroy(struct wl_client *c, struct wl_resource *r)
 {
     (void)c;
@@ -339,6 +358,9 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r)
     if (!s || s->destroyed) return;
     if (s->attached_meta) {
         buf_meta_t *m = (buf_meta_t *)s->attached_meta;
+        /* 若新提交的 buffer 与当前显示的是同一块（客户端收到 release 后复用），
+         * 说明它重新被合成器占用：清除已 release 标志，等本帧合成完再 release 一次。 */
+        if (m->released) m->released = false;
         s->buffer_meta = m;
         s->pixels = m->pixels;
         s->buf_w = m->width;
@@ -796,6 +818,11 @@ void ld_wl_send_frames(ld_wl_t *wl)
             free(cb);
             cb = next;
         }
+        /* 合成已完成，当前 buffer 的像素已被 blit 到 fb，可以归还客户端复用。
+         * 缺这一步 GTK/Qt 会认为 buffer 一直被占用 → 反复 destroy+create →
+         * 触发 surface 反复 unmapped/mapped → 整屏闪烁。released 标志幂等。 */
+        if (!s->destroyed && s->mapped && s->buffer_meta)
+            buffer_release((buf_meta_t *)s->buffer_meta);
     }
     wl_display_flush_clients(wl->display);
 }
