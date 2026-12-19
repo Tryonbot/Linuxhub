@@ -28,6 +28,10 @@ static const ld_app_t DEFAULT_APPS[] = {
     { "FILES",  "exec nautilus --new-window" },
     { "TERM",   "exec gnome-terminal --wait" },
     { "EDITOR", "exec gnome-text-editor" },
+    /* Firefox：原生 Wayland 后端 + 软件渲染（本环境无 EGL/dmabuf 导入）。
+     * MOZ_ENABLE_WAYLAND=1 强制 Gecko 走 Wayland 而非 X11/Xwayland；
+     * 软件渲染相关变量在 ld_apps_launch 里统一注入。 */
+    { "WEB",    "exec /opt/firefox/firefox --new-window" },
 };
 #define DEFAULT_COUNT (sizeof(DEFAULT_APPS)/sizeof(DEFAULT_APPS[0]))
 
@@ -89,6 +93,19 @@ bool ld_apps_launch(const ld_apps_t *apps, int index)
         setenv("GDK_BACKEND", "wayland", 1);
         setenv("CLUTTER_BACKEND", "wayland", 1);
         setenv("XDG_SESSION_TYPE", "wayland", 1);
+        /* Firefox/Gecko：强制原生 Wayland 后端并关掉对 EGL/dmabuf 的依赖。
+         * lite-desktop 只有 wl_shm 软件合成，没有 EGL/dmabuf 导入；Firefox 默认
+         * 走 WebRender+EGL 会因 bind 不到显示而退回或崩溃。这里强制软件渲染：
+         * MOZ_ENABLE_WAYLAND=1 选 Wayland 后端；LIBGL_ALWAYS_SOFTWARE + llvmpipe
+         * 让 GDK/WebRender 用 CPU 渲染并把结果经 wl_shm 交给 compositor。
+         * 沙箱在 user.js 里已全关；这里补环境变量以防子进程沿用到宿主配置。 */
+        setenv("MOZ_ENABLE_WAYLAND", "1", 1);
+        setenv("GALLIUM_DRIVER", "llvmpipe", 1);
+        setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+        setenv("MOZ_DISABLE_CONTENT_SANDBOX", "1", 1);
+        setenv("MOZ_DISABLE_GPU_SANDBOX", "1", 1);
+        setenv("MOZ_DISABLE_RDD_SANDBOX", "1", 1);
+        setenv("MOZ_DISABLE_SOCKET_PROCESS_SANDBOX", "1", 1);
         /* 用 /bin/sh -c 执行，支持参数；exec 保证 sh 被应用替换 */
         execl("/bin/sh", "sh", "-c", apps->apps[index].cmd, (char *)NULL);
         /* 走到这里说明 exec 失败 */

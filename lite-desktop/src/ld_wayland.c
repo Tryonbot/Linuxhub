@@ -462,6 +462,70 @@ static const struct wl_compositor_interface compositor_impl = {
 };
 
 /* ================================================================
+ * wl_subcompositor —— Firefox/GTK 的强依赖。
+ * 子表面用于滚动条、视频叠层、弹出层、输入框光标等。Gecko 启动时会
+ * wl_registry_bind("wl_subcompositor")，缺这个 global 会直接退掉 Wayland 后端。
+ * 实现最小可用集：get_subsurface + set_position；合成时按父 surface 定位。
+ * ================================================================ */
+static void subsurf_destroy(struct wl_client *c, struct wl_resource *r)
+{ (void)c; wl_resource_destroy(r); }
+static void subsurf_set_position(struct wl_client *c, struct wl_resource *r,
+                                 int32_t x, int32_t y)
+{
+    (void)c;
+    ld_wl_surface_t *s = surf(r);
+    if (s) { s->sub_x = x; s->sub_y = y; }
+}
+static void subsurf_place_above(struct wl_client *c, struct wl_resource *r,
+                                struct wl_resource *sibling)
+{ (void)c;(void)r;(void)sibling; }
+static void subsurf_place_below(struct wl_client *c, struct wl_resource *r,
+                                struct wl_resource *sibling)
+{ (void)c;(void)r;(void)sibling; }
+static void subsurf_set_sync(struct wl_client *c, struct wl_resource *r)
+{ (void)c;(void)r; }
+static void subsurf_set_desync(struct wl_client *c, struct wl_resource *r)
+{ (void)c;(void)r; }
+static const struct wl_subsurface_interface subsurface_impl = {
+    .destroy = subsurf_destroy,
+    .set_position = subsurf_set_position,
+    .place_above = subsurf_place_above,
+    .place_below = subsurf_place_below,
+    .set_sync = subsurf_set_sync,
+    .set_desync = subsurf_set_desync,
+};
+
+static void subcomp_destroy(struct wl_client *c, struct wl_resource *r)
+{ (void)c; wl_resource_destroy(r); }
+static void subcomp_get_subsurface(struct wl_client *client, struct wl_resource *r,
+                                   uint32_t id, struct wl_resource *surface,
+                                   struct wl_resource *parent)
+{
+    (void)r;
+    ld_wl_surface_t *s = surf(surface);
+    ld_wl_surface_t *p = surf(parent);
+    if (!s || !p) { wl_client_post_no_memory(client); return; }
+    struct wl_resource *sr = wl_resource_create(client, &wl_subsurface_interface, 1, id);
+    if (!sr) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(sr, &subsurface_impl, s, NULL);
+    s->is_subsurface = true;
+    s->sub_parent = p;
+    s->sub_x = 0; s->sub_y = 0;
+}
+static const struct wl_subcompositor_interface subcomp_impl = {
+    .destroy = subcomp_destroy,
+    .get_subsurface = subcomp_get_subsurface,
+};
+static void bind_subcompositor(struct wl_client *client, void *data,
+                               uint32_t ver, uint32_t id)
+{
+    (void)ver;(void)data;
+    struct wl_resource *r = wl_resource_create(client, &wl_subcompositor_interface, 1, id);
+    if (!r) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(r, &subcomp_impl, NULL, NULL);
+}
+
+/* ================================================================
  * xdg_positioner
  * ================================================================ */
 static void pos_destroy(struct wl_client *c, struct wl_resource *r){ (void)c; wl_resource_destroy(r); }
@@ -797,7 +861,23 @@ static void bind_xdg_wm(struct wl_client *client,void *data,uint32_t ver,uint32_
 /* ================================================================
  * 软件合成：把 ARGB8888/XRGB8888 buffer blit 到 ld_fb
  * ================================================================ */
-static void blit_surface(ld_fb_t *fb, ld_wl_surface_t *s)
+/* 计算 surface 在 framebuffer 上的绝对坐标。subsurface 相对父 surface 定位，
+ * 可嵌套；普通顶层 surface 直接用自身的 x/y。 */
+static void surface_abs_pos(ld_wl_surface_t *s, int *out_x, int *out_y, int depth)
+{
+    /* 顶层 surface 的 x/y 是绝对坐标；subsurface 的绝对位置 = 父的绝对位置
+     * + 自身相对父的偏移。递归求父位置，支持嵌套。 */
+    if (!s->is_subsurface || !s->sub_parent || depth > 16) {
+        *out_x = s->x; *out_y = s->y;
+        return;
+    }
+    int px = 0, py = 0;
+    surface_abs_pos(s->sub_parent, &px, &py, depth + 1);
+    *out_x = px + s->sub_x;
+    *out_y = py + s->sub_y;
+}
+
+static void blit_surface(ld_fb_t *fb, ld_wl_surface_t *s, int base_x, int base_y)
 {
     if (!s->pixels || s->buf_w <= 0 || s->buf_h <= 0 || s->stride <= 0) return;
     const uint8_t *src = (const uint8_t *)s->pixels;
@@ -805,12 +885,12 @@ static void blit_surface(ld_fb_t *fb, ld_wl_surface_t *s)
     bool opaque = (s->format == WL_SHM_FORMAT_XRGB8888);
 
     for (int y = 0; y < sh; y++) {
-        int fy = s->y + y;
+        int fy = base_y + y;
         if (fy < 0 || fy >= (int)fb->height) continue;
         const uint8_t *srow = src + (size_t)y * ss;
         uint8_t *drow = fb->pixels + (size_t)fy * fb->stride;
         for (int x = 0; x < sw; x++) {
-            int fx = s->x + x;
+            int fx = base_x + x;
             if (fx < 0 || fx >= (int)fb->width) continue;
             uint8_t B = srow[x*4+0], G = srow[x*4+1], R = srow[x*4+2];
             uint8_t A = opaque ? 0xff : srow[x*4+3];
@@ -850,6 +930,7 @@ ld_wl_t *ld_wl_create(int width, int height, const char *socket_name)
     snprintf(wl->socket_name, sizeof(wl->socket_name), "%s", name);
 
     wl_global_create(wl->display, &wl_compositor_interface, 5, wl, bind_compositor);
+    wl_global_create(wl->display, &wl_subcompositor_interface, 1, wl, bind_subcompositor);
     wl_global_create(wl->display, &wl_shm_interface, 1, wl, bind_shm);
     wl_global_create(wl->display, &wl_data_device_manager_interface, 3, wl, bind_data_device_manager);
     wl_global_create(wl->display, &wl_seat_interface, 5, wl, bind_seat);
@@ -890,7 +971,9 @@ int ld_wl_composite(ld_wl_t *wl, ld_fb_t *fb)
         if (s->destroyed || !s->mapped || s->is_cursor) continue;
         if (!s->pixels || s->buf_w <= 0 || s->buf_h <= 0 || s->stride <= 0)
             g_ld_empty_frames++;  /* 本应显示却无像素：这一帧会闪 */
-        blit_surface(fb, s);
+        int ax, ay;
+        surface_abs_pos(s, &ax, &ay, 0);
+        blit_surface(fb, s, ax, ay);
         n++;
     }
     return n;
@@ -922,8 +1005,13 @@ static ld_wl_surface_t *hit_test(ld_wl_t *wl, float x, float y)
 {
     ld_wl_surface_t *hit = NULL;
     for (ld_wl_surface_t *s = wl->surfaces; s; s = s->next) {
-        if (s->destroyed || !s->mapped || s->is_cursor || s->buf_w <= 0) continue;
-        if (x >= s->x && x < s->x + s->buf_w && y >= s->y && y < s->y + s->buf_h)
+        /* 光标 surface 与子表面都不参与命中：光标由系统处理，子表面点击穿透到
+         * 父窗口（Firefox 的滚动条/视频叠层点击要落到父窗口的 GTK 事件处理）。 */
+        if (s->destroyed || !s->mapped || s->is_cursor || s->is_subsurface || s->buf_w <= 0)
+            continue;
+        int ax, ay;
+        surface_abs_pos(s, &ax, &ay, 0);
+        if (x >= ax && x < ax + s->buf_w && y >= ay && y < ay + s->buf_h)
             hit = s; /* 取最上层命中 */
     }
     return hit;

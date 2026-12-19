@@ -51,6 +51,12 @@ typedef struct ld_wl_surface {
                                         * commit 光标图片后把它当普通 surface 混进来，
                                         * 若不标记会在屏幕上显示成鼠标指针并吞掉点击。 */
 
+    /* wl_subsurface:Firefox/GTK 用子表面做滚动条、视频叠层、弹出层。
+     * 子表面跟随父 surface 定位，不进主命中链表。 */
+    bool   is_subsurface;
+    struct ld_wl_surface *sub_parent;
+    int    sub_x, sub_y;               /* 相对父 surface 的偏移 */
+
     struct wl_resource *xdg_surface_res;
     struct wl_resource *xdg_toplevel_res;
     uint32_t pending_configure_serial;
